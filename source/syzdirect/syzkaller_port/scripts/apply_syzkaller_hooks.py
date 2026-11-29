@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""
+Idempotent hook applier that wires the isolated SyzDirect / SyzXArch drop-in
+modules (pkg/direct, prog/direct_gen.go, executor/kcov_direct.h) into a modern
+upstream google/syzkaller checkout with minimal surface area:
+
+  1. pkg/flatrpc/flatrpc.fbs  (adds min_dist, hit_pairs, obs_events to CallInfoRaw)
+  2. executor/executor_linux.h & executor/executor.cc
+  3. pkg/fuzzer/fuzzer.go & pkg/fuzzer/job.go
+  4. syz-manager/manager.go
+
+Usage:
+  python3 apply_syzkaller_hooks.py /path/to/syzkaller_upstream
+"""
+
+import os
+import sys
+
+MARKER = "SYZDIRECT_UPSTREAM_HOOK_V2"
+
+
+def read_text(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def write_text(path: str, content: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(content)
+
+
+def replace_once(src: str, old: str, new: str, label: str) -> str:
+    if old not in src:
+        raise RuntimeError(f"Anchor not found for {label}:\n{old}")
+    return src.replace(old, new, 1)
+
+
+def patch_flatrpc_fbs(root: str) -> None:
+    path = os.path.join(root, "pkg", "flatrpc", "flatrpc.fbs")
+    src = read_text(path)
+    if MARKER in src:
+        print(f"[=] {path} already hooked.")
+        return
+
+    old = "\t// Comparison operands.\n\tcomps\t\t\t:[ComparisonRaw];\n}"
+    new = (
+        "\t// Comparison operands.\n"
+        "\tcomps\t\t\t:[ComparisonRaw];\n"
+        f"\t// {MARKER}: SyzDirect / SyzXArch KCOV extended feedback.\n"
+        "\tmin_dist\t\t:uint32 = 4294967295;\n"
+        "\thit_pairs\t\t:[uint32];\n"
+        "\tobs_events\t\t:[uint64];\n"
+        "}"
+    )
+    src = replace_once(src, old, new, "flatrpc.fbs CallInfoRaw")
+    write_text(path, src)
+    print(f"[+] Hooked {path}")
+
+
+def patch_executor_linux_h(root: str) -> None:
+    path = os.path.join(root, "executor", "executor_linux.h")
+    src = read_text(path)
+    if MARKER in src:
+        print(f"[=] {path} already hooked.")
+        return
+
+    # 1. Include kcov_direct.h right after KCOV_TRACE_CMP
+    src = replace_once(
+        src,
+        "const unsigned long KCOV_TRACE_CMP = 1;",
+        f"const unsigned long KCOV_TRACE_CMP = 1;\n#include \"kcov_direct.h\" // {MARKER}",
+        "executor_linux.h include kcov_direct.h",
+    )
+
+    # 2. Record collect_comps on cover_t in cover_enable()
+    src = replace_once(
+        src,
+        "static void cover_enable(cover_t* cov, bool collect_comps, bool extra)\n{\n\tunsigned int kcov_mode = collect_comps ? KCOV_TRACE_CMP : KCOV_TRACE_PC;",
+        "static void cover_enable(cover_t* cov, bool collect_comps, bool extra)\n{\n\tcov->collect_comps = collect_comps;\n\tunsigned int kcov_mode = collect_comps ? KCOV_TRACE_CMP : KCOV_TRACE_PC;",
+        "executor_linux.h cover_enable",
+    )
+
+    # 3. Reset SyzDirect header + PC counter in cover_reset()
+    src = replace_once(
+        src,
+        "\t\tcover_unprotect();\n\t\t*(uint64*)cov->data = 0;\n\t\tcover_protect();",
+        (
+            "\t\tcover_unprotect();\n"
+            "\t\tif (!cov->collect_comps) {\n"
+            "\t\t\tsyzdirect_kcov_reset(cov->data);\n"
+            "\t\t\t*(uint64*)syzdirect_kcov_pc_area(cov->data) = 0;\n"
+            "\t\t} else {\n"
+            "\t\t\t*(uint64*)cov->data = 0;\n"
+            "\t\t}\n"
+            "\t\tcover_protect();"
+        ),
+        "executor_linux.h cover_reset",
+    )
+
+    # 4. Offset PC count & data_offset in cover_collect_impl() for PC mode (leave CMP mode untouched)
+    src = replace_once(
+        src,
+        "static void cover_collect_impl(cover_t* cov)\n{\n\tcov->size = *(cover_data_t*)cov->data;\n\tcov->overflow = cov->size >= (cov->data_end - (cov->data + cov->data_offset)) / sizeof(cover_data_t);\n}",
+        (
+            "static void cover_collect_impl(cover_t* cov)\n{\n"
+            "\tif (!cov->collect_comps) {\n"
+            "\t\tcov->data_offset = kSyzDirectHeaderBytes + sizeof(cover_data_t);\n"
+            "\t\tcov->size = *(cover_data_t*)syzdirect_kcov_pc_area(cov->data);\n"
+            "\t} else {\n"
+            "\t\tcov->data_offset = sizeof(cover_data_t);\n"
+            "\t\tcov->size = *(cover_data_t*)cov->data;\n"
+            "\t}\n"
+            "\tcov->overflow = cov->size >= (cov->data_end - (cov->data + cov->data_offset)) / sizeof(cover_data_t);\n"
+            "}"
+        ),
+        "executor_linux.h cover_collect_impl",
+    )
+
+    write_text(path, src)
+    print(f"[+] Hooked {path}")
+
+
+def patch_executor_cc(root: str) -> None:
+    path = os.path.join(root, "executor", "executor.cc")
+    src = read_text(path)
+    if MARKER in src:
+        print(f"[=] {path} already hooked.")
+        return
+
+    old = (
+        "\trpc::CallInfoRawBuilder builder(*output_builder);\n"
+        "\tif (cov->overflow)\n"
+        "\t\tflags |= rpc::CallFlag::CoverageOverflow;\n"
+        "\tbuilder.add_flags(flags);\n"
+        "\tbuilder.add_error(error);\n"
+        "\tif (signal_off)\n"
+        "\t\tbuilder.add_signal(signal_off);\n"
+        "\tif (cover_off)\n"
+        "\t\tbuilder.add_cover(cover_off);\n"
+        "\tif (comps_off)\n"
+        "\t\tbuilder.add_comps(comps_off);"
+    )
+    new = (
+        f"\t// {MARKER}: collect SyzDirect min_dist, target hit counts, and obs events.\n"
+        "\tuint32_t syzdirect_min_dist = 0xFFFFFFFFu;\n"
+        "\tflatbuffers::Offset<flatbuffers::Vector<uint32_t>> hit_pairs_off = 0;\n"
+        "\tflatbuffers::Offset<flatbuffers::Vector<uint64_t>> obs_events_off = 0;\n"
+        "#if GOOS_linux\n"
+        "\tif (!flag_comparisons && cov && cov->data && !cov->collect_comps) {\n"
+        "\t\tconst syzdirect_kcov_header_t* hdr = syzdirect_kcov_header(cov->data);\n"
+        "\t\tsyzdirect_min_dist = hdr->dist_area[0];\n"
+        "\t\tstd::vector<uint32_t> hit_pairs;\n"
+        "\t\tfor (uint32_t i = 1; i < kSyzDirectDistSlots; i++) {\n"
+        "\t\t\tif (hdr->dist_area[i] != 0) {\n"
+        "\t\t\t\thit_pairs.push_back(i - 1);\n"
+        "\t\t\t\thit_pairs.push_back(hdr->dist_area[i]);\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t\tif (!hit_pairs.empty())\n"
+        "\t\t\thit_pairs_off = fbb.CreateVector(hit_pairs);\n"
+        "\t\tuint32_t obs_n = hdr->obs_count;\n"
+        "\t\tif (obs_n > kSyzDirectMaxObsEvents)\n"
+        "\t\t\tobs_n = kSyzDirectMaxObsEvents;\n"
+        "\t\tif (obs_n > 0) {\n"
+        "\t\t\tstd::vector<uint64_t> obs_flat;\n"
+        "\t\t\tobs_flat.reserve(obs_n * 3);\n"
+        "\t\t\tfor (uint32_t i = 0; i < obs_n; i++) {\n"
+        "\t\t\t\tconst auto& ev = hdr->obs_events[i];\n"
+        "\t\t\t\tuint64_t meta = (uint64_t)ev.obs_id | ((uint64_t)ev.phase << 32) | ((uint64_t)ev.flags << 48);\n"
+        "\t\t\t\tobs_flat.push_back(meta);\n"
+        "\t\t\t\tobs_flat.push_back(ev.val);\n"
+        "\t\t\t\tobs_flat.push_back(ev.aux);\n"
+        "\t\t\t}\n"
+        "\t\t\tobs_events_off = fbb.CreateVector(obs_flat);\n"
+        "\t\t}\n"
+        "\t}\n"
+        "#endif\n"
+        "\trpc::CallInfoRawBuilder builder(*output_builder);\n"
+        "\tif (cov->overflow)\n"
+        "\t\tflags |= rpc::CallFlag::CoverageOverflow;\n"
+        "\tbuilder.add_flags(flags);\n"
+        "\tbuilder.add_error(error);\n"
+        "\tif (signal_off)\n"
+        "\t\tbuilder.add_signal(signal_off);\n"
+        "\tif (cover_off)\n"
+        "\t\tbuilder.add_cover(cover_off);\n"
+        "\tif (comps_off)\n"
+        "\t\tbuilder.add_comps(comps_off);\n"
+        "\tif (syzdirect_min_dist != 0xFFFFFFFFu)\n"
+        "\t\tbuilder.add_min_dist(syzdirect_min_dist);\n"
+        "\tif (!hit_pairs_off.IsNull())\n"
+        "\t\tbuilder.add_hit_pairs(hit_pairs_off);\n"
+        "\tif (!obs_events_off.IsNull())\n"
+        "\t\tbuilder.add_obs_events(obs_events_off);"
+    )
+    src = replace_once(src, old, new, "executor.cc write_output")
+    write_text(path, src)
+    print(f"[+] Hooked {path}")
+
+
+def patch_fuzzer_pkg(root: str) -> None:
+    fuzzer_go = os.path.join(root, "pkg", "fuzzer", "fuzzer.go")
+    src = read_text(fuzzer_go)
+    if MARKER not in src:
+        src = replace_once(
+            src,
+            '"github.com/google/syzkaller/pkg/corpus"',
+            f'"github.com/google/syzkaller/pkg/corpus"\n\t"github.com/google/syzkaller/pkg/direct" // {MARKER}',
+            "fuzzer.go import direct",
+        )
+        src = replace_once(
+            src,
+            "\tModeKFuzzTest  bool\n}",
+            "\tModeKFuzzTest  bool\n\tDirect         *direct.Controller\n}",
+            "fuzzer.go Config.Direct",
+        )
+        src = replace_once(
+            src,
+            "\tif res.Info != nil {\n\t\tfuzzer.statExecTime.Add(int(res.Info.Elapsed / 1e6))",
+            (
+                "\tif res.Info != nil {\n"
+                "\t\tif fuzzer.Config.Direct != nil && req.Prog != nil {\n"
+                "\t\t\tfuzzer.recordDirectFeedback(req.Prog, res.Info)\n"
+                "\t\t}\n"
+                "\t\tfuzzer.statExecTime.Add(int(res.Info.Elapsed / 1e6))"
+            ),
+            "fuzzer.go processResult direct feedback",
+        )
+        helper_fn = """
+func (fuzzer *Fuzzer) recordDirectFeedback(p *prog.Prog, info *flatrpc.ProgInfo) {
+	fb := direct.CallFeedback{
+		MinDist:   direct.InvalidDist,
+		HitCounts: make(direct.ProgHitCounts),
+	}
+	collectCall := func(ci *flatrpc.CallInfo, callID int) {
+		if ci == nil {
+			return
+		}
+		if ci.MinDist < fb.MinDist {
+			fb.MinDist = ci.MinDist
+		}
+		for i := 0; i+1 < len(ci.HitPairs); i += 2 {
+			xidx := ci.HitPairs[i]
+			cnt := ci.HitPairs[i+1]
+			item := fb.HitCounts[xidx]
+			item.Count += cnt
+			item.CallIds = append(item.CallIds, callID)
+			fb.HitCounts[xidx] = item
+		}
+		for i := 0; i+2 < len(ci.ObsEvents); i += 3 {
+			meta := ci.ObsEvents[i]
+			fb.ObsEvents = append(fb.ObsEvents, direct.ObsEvent{
+				ObsID: uint32(meta & 0xFFFFFFFF),
+				Phase: uint16((meta >> 32) & 0xFFFF),
+				Flags: uint16((meta >> 48) & 0xFFFF),
+				Val:   ci.ObsEvents[i+1],
+				Aux:   ci.ObsEvents[i+2],
+			})
+		}
+	}
+	for idx, ci := range info.Calls {
+		callID := -1
+		if idx < len(p.Calls) {
+			callID = p.Calls[idx].Meta.ID
+		}
+		collectCall(ci, callID)
+	}
+	collectCall(info.Extra, -1)
+	fuzzer.Config.Direct.RecordFeedback(p, fb)
+}
+"""
+        src = src + helper_fn
+        write_text(fuzzer_go, src)
+        print(f"[+] Hooked {fuzzer_go}")
+    else:
+        print(f"[=] {fuzzer_go} already hooked.")
+
+    job_go = os.path.join(root, "pkg", "fuzzer", "job.go")
+    jsrc = read_text(job_go)
+    if MARKER not in jsrc:
+        old = (
+            "func genProgRequest(fuzzer *Fuzzer, rnd *rand.Rand) *queue.Request {\n"
+            "\tp := fuzzer.target.Generate(rnd,\n"
+            "\t\tfuzzer.RecommendedCalls(),\n"
+            "\t\tfuzzer.ChoiceTable())"
+        )
+        new = (
+            f"func genProgRequest(fuzzer *Fuzzer, rnd *rand.Rand) *queue.Request {{ // {MARKER}\n"
+            "\tvar p *prog.Prog\n"
+            "\tif fuzzer.Config.Direct != nil {\n"
+            "\t\ttcall, rcall := fuzzer.Config.Direct.SelectCallPair(rnd)\n"
+            "\t\tp = fuzzer.target.GenerateDirected(rnd, fuzzer.RecommendedCalls(), fuzzer.ChoiceTable(), tcall, rcall)\n"
+            "\t} else {\n"
+            "\t\tp = fuzzer.target.Generate(rnd,\n"
+            "\t\t\tfuzzer.RecommendedCalls(),\n"
+            "\t\t\tfuzzer.ChoiceTable())\n"
+            "\t}"
+        )
+        jsrc = replace_once(jsrc, old, new, "job.go genProgRequest")
+        write_text(job_go, jsrc)
+        print(f"[+] Hooked {job_go}")
+    else:
+        print(f"[=] {job_go} already hooked.")
+
+
+def patch_syz_manager(root: str) -> None:
+    mgr_go = os.path.join(root, "syz-manager", "manager.go")
+    src = read_text(mgr_go)
+    if MARKER in src:
+        print(f"[=] {mgr_go} already hooked.")
+        return
+
+    src = replace_once(
+        src,
+        '"github.com/google/syzkaller/pkg/corpus"',
+        f'"github.com/google/syzkaller/pkg/corpus"\n\t"github.com/google/syzkaller/pkg/direct" // {MARKER}',
+        "manager.go import direct",
+    )
+    src = replace_once(
+        src,
+        '\tflagTests  = flag.String("tests", "", "prefix to match test file names (for -mode run-tests)")',
+        (
+            '\tflagTests    = flag.String("tests", "", "prefix to match test file names (for -mode run-tests)")\n'
+            '\tflagCallFile = flag.String("callfile", "", "SyzDirect target/related syscall JSON file")\n'
+            '\tflagHitIndex = flag.Uint("hitindex", 0, "SyzDirect target kcov_mark_block index")'
+        ),
+        "manager.go CLI flags",
+    )
+    src = replace_once(
+        src,
+        "\t\t\tModeKFuzzTest: mgr.cfg.Experimental.EnableKFuzzTest,\n\t\t}, rnd, mgr.target)",
+        (
+            "\t\t\tModeKFuzzTest: mgr.cfg.Experimental.EnableKFuzzTest,\n"
+            "\t\t\tDirect:        mgr.initDirectController(enabledSyscalls),\n"
+            "\t\t}, rnd, mgr.target)"
+        ),
+        "manager.go pass Direct controller to NewFuzzer",
+    )
+    helper = """
+func (mgr *Manager) initDirectController(enabled map[*prog.Syscall]bool) *direct.Controller {
+	if *flagCallFile == "" {
+		return nil
+	}
+	ctrl, err := direct.NewController(mgr.target, *flagCallFile, enabled, uint32(*flagHitIndex))
+	if err != nil {
+		log.Fatalf("failed to initialize SyzDirect controller: %v", err)
+	}
+	log.Logf(0, "SyzDirect enabled: callfile=%s hitindex=%d", *flagCallFile, *flagHitIndex)
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			minD, maxD, hits := ctrl.Stats()
+			log.Logf(0, "SyzDirect stats: min_dist=%d max_dist=%d target_hits=%d", minD, maxD, hits)
+			if data, err := ctrl.DumpHitLogJSON(); err == nil {
+				_ = osutil.WriteFile(filepath.Join(mgr.cfg.Workdir, "hitLog.json"), data)
+			}
+		}
+	}()
+	return ctrl
+}
+"""
+    src = src + helper
+    write_text(mgr_go, src)
+    print(f"[+] Hooked {mgr_go}")
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print(f"Usage: {sys.argv[0]} /path/to/syzkaller_upstream", file=sys.stderr)
+        return 1
+    root = os.path.abspath(sys.argv[1])
+    patch_flatrpc_fbs(root)
+    patch_executor_linux_h(root)
+    patch_executor_cc(root)
+    patch_fuzzer_pkg(root)
+    patch_syz_manager(root)
+    print("[+] All 4 upstream Syzkaller hook points applied cleanly.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

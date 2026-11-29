@@ -48,7 +48,7 @@ func extractResourceDevice(resourceArg *prog.ResourceType, target *prog.Target) 
 	}
 
 	res := make([]string, 0)
-	ctors := append([]prog.SyscallCtor{}, resourceArg.Desc.Ctors...)
+	ctors := append(resourceArg.Desc.Ctors[:0:0], resourceArg.Desc.Ctors...)
 	for _, sub := range target.Resources {
 		if isCompatibleResource(resourceArg.Desc.Kind, sub.Kind) {
 			ctors = append(ctors, sub.Ctors...)

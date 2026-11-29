@@ -50,7 +50,6 @@ static_assert(sizeof(syzdirect_kcov_header_t) == 2752, "kcov header layout misma
 static_assert(sizeof(syzdirect_kcov_header_t) % 8 == 0, "kcov header must be 8-byte aligned");
 
 static constexpr size_t kSyzDirectHeaderBytes = sizeof(syzdirect_kcov_header_t);
-static constexpr size_t kSyzDirectHeaderWords64 = kSyzDirectHeaderBytes / sizeof(uint64_t);
 
 static inline syzdirect_kcov_header_t* syzdirect_kcov_header(void* mmap_base)
 {
