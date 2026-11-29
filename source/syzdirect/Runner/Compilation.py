@@ -1,170 +1,175 @@
-import Config
 import os
 import shutil
+import Config
+
+
+def _arch_profile():
+    return Config.ARCH_PROFILES[Config.TargetArch]
+
 
 def PrepareSourceCode():
     for datapoint in Config.datapoints:
-        caseIdx=datapoint['idx']
-        kernel_commit=datapoint['kernel commit']
-        caseSrcDir=Config.getSrcDirByCase(caseIdx)
+        caseIdx = datapoint['idx']
+        kernel_commit = datapoint['kernel commit']
+        caseSrcDir = Config.getSrcDirByCase(caseIdx)
         if not os.path.exists(caseSrcDir):
-            if Config.LinuxSrcTemplate!=None:
-                shutil.copytree(Config.LinuxSrcTemplate,caseSrcDir)
+            if Config.LinuxSrcTemplate is not None:
+                shutil.copytree(Config.LinuxSrcTemplate, caseSrcDir)
             else:
-                clonecmd=f'cd {Config.SrcDirRoot} && git clone https://github.com/torvalds/linux.git case_{caseIdx}'
+                clonecmd = f'cd {Config.SrcDirRoot} && git clone https://github.com/torvalds/linux.git case_{caseIdx}'
                 Config.ExecuteCMD(clonecmd)
         assert os.path.exists(caseSrcDir)
-        
-        checkoutcmd=f"cd {caseSrcDir} && git checkout -f {kernel_commit}"
+
+        checkoutcmd = f"cd {caseSrcDir} && git checkout -f {kernel_commit}"
         Config.ExecuteCMD(checkoutcmd)
-        
-        applykcovcmd=f"cd {caseSrcDir} && git apply {Config.KcovPatchPath}"
-        if Config.ExecuteCMD(applykcovcmd)[1].find("patch failed") != -1:
-            Config.logging.error(f"[case {caseIdx}] Fail to apply kcov patch!!! Please manually apply!!!")
-        
-        
+
+        # Apply upgraded Linux 6.x / 7.x mainline KCOV patcher (idempotent)
+        patch_cmd = f"python3 {Config.KcovPatcherScript} {caseSrcDir}"
+        stdout, stderr = Config.ExecuteCMD(patch_cmd)
+        if stderr.strip():
+            Config.logging.warning(f"[case {caseIdx}] KCOV patcher stderr: {stderr.strip()}")
+        Config.logging.info(f"[case {caseIdx}] KCOV patcher output: {stdout.strip()}")
         Config.logging.info(f"[case {caseIdx}] Finished preparing source code")
-        
-    
-    
-    
+
+
 def CompileKernelToBitcodeNormal():
-    emit_contents=f'''#!/bin/sh
-CLANG={Config.ClangPath}
-if [ ! -e $CLANG ]
-then
-    exit
+    profile = _arch_profile()
+    kernel_arch = profile["kernel_arch"]
+
+    emit_contents = f'''#!/bin/sh
+CLANG="{Config.ClangPath}"
+if [ ! -e "$CLANG" ]; then
+    exit 1
 fi
-OFILE=`echo $* | sed -e 's/^.* \(.*\.o\) .*$/\\1/'`
-if [ "x$OFILE" != x -a "$OFILE" != "$*" ] ; then
-    $CLANG -emit-llvm -g "$@" >/dev/null 2>&1 > /dev/null
-    if [ -f "$OFILE" ] ; then
-        BCFILE=`echo $OFILE | sed -e 's/o$/llbc/'`
-        #file $OFILE | grep -q "LLVM IR bitcode" && mv $OFILE $BCFILE || true
-        if [ `file $OFILE | grep -c "LLVM IR bitcode"` -eq 1 ]; then
-            mv $OFILE $BCFILE
+OFILE=$(echo "$@" | sed -n 's/.* -o \\([^ ]*\\.o\\).*/\\1/p')
+if [ -n "$OFILE" ]; then
+    "$CLANG" -emit-llvm -g "$@" >/dev/null 2>&1 || true
+    if [ -f "$OFILE" ]; then
+        BCFILE=$(echo "$OFILE" | sed 's/\\.o$/.llbc/')
+        if file "$OFILE" | grep -q "LLVM IR bitcode"; then
+            mv "$OFILE" "$BCFILE"
         else
-            touch $BCFILE
+            touch "$BCFILE"
         fi
     fi
 fi
-exec $CLANG "$@"
-    
-    '''
-    if os.path.exists(Config.EmitScriptPath):
-        os.remove(Config.EmitScriptPath)
-    with open(Config.EmitScriptPath,"w") as f:
+exec "$CLANG" "$@"
+'''
+    with open(Config.EmitScriptPath, "w") as f:
         f.write(emit_contents)
-    os.chmod(Config.EmitScriptPath,0o775)
-    
+    os.chmod(Config.EmitScriptPath, 0o775)
+
     for datapoint in Config.datapoints:
-        caseIdx=datapoint['idx']
-        configPath=datapoint['config path']
-        caseBCDir=Config.getBitcodeDirByCase(caseIdx)
-        
+        caseIdx = datapoint['idx']
+        configPath = datapoint['config path']
+        caseBCDir = Config.getBitcodeDirByCase(caseIdx)
+
         if IsCompilationSuccessfulByCase(caseBCDir):
-            Config.logging.info(f"[case {caseIdx}] Already compiled. Skip")
+            Config.logging.info(f"[case {caseIdx} arch {Config.TargetArch}] Already compiled. Skip")
             continue
         elif os.path.exists(caseBCDir):
             shutil.rmtree(caseBCDir, ignore_errors=True)
-        
-        Config.logging.info(f"[case {caseIdx}] starting compiling, target output to {caseBCDir}")
+
+        Config.logging.info(f"[case {caseIdx} arch {Config.TargetArch}] Compiling bitcode -> {caseBCDir}")
         Config.PrepareDir(caseBCDir)
-        
-        cpcmd=f"cp {configPath} {os.path.join(caseBCDir, '.config')}"
-        Config.ExecuteCMD(cpcmd)
-        
-        DisabledConfigs=[
-            "CONFIG_KASAN","CONFIG_KCSAN","CONFIG_UBSAN","CONFIG_HAVE_DEBUG_KMEMLEAK"
+
+        shutil.copyfile(configPath, os.path.join(caseBCDir, '.config'))
+
+        DisabledConfigs = [
+            "CONFIG_KASAN", "CONFIG_KCSAN", "CONFIG_UBSAN",
+            "CONFIG_HAVE_DEBUG_KMEMLEAK", "CONFIG_WERROR"
         ]
         with open(os.path.join(caseBCDir, '.config'), "a") as f:
             f.writelines([f"{c}=n\n" for c in DisabledConfigs])
-            f.writelines("\nCONFIG_KCOV=y\n")
+            f.write("\nCONFIG_KCOV=y\nCONFIG_DEBUG_INFO=y\nCONFIG_DEBUG_INFO_DWARF4=y\n")
 
-        
-        
-        compile_command = f"cd {Config.getSrcDirByCase(caseIdx)} && git checkout -- scripts/Makefile.kcov && make clean && make mrproper && yes | make CC={Config.EmitScriptPath} O={caseBCDir} oldconfig && make CC=\'{Config.EmitScriptPath}\' O={caseBCDir} -j{Config.CPUNum}"
-        # print(Config.ExecuteCMD(compile_command))
+        compile_command = (
+            f"cd {Config.getSrcDirByCase(caseIdx)} && "
+            f"make ARCH={kernel_arch} LLVM=1 CC='{Config.EmitScriptPath}' O={caseBCDir} olddefconfig && "
+            f"make ARCH={kernel_arch} LLVM=1 CC='{Config.EmitScriptPath}' O={caseBCDir} -j{Config.CPUNum}"
+        )
         os.system(compile_command)
         if IsCompilationSuccessfulByCase(caseBCDir):
-            Config.logging.info(f"[case {caseIdx}] Successfully compiled bitcode")
+            Config.logging.info(f"[case {caseIdx} arch {Config.TargetArch}] Successfully compiled bitcode")
         else:
-            Config.logging.info(f"[case {caseIdx}] Error compiling bitcode!!!")
-            
-        
-    
+            Config.logging.error(f"[case {caseIdx} arch {Config.TargetArch}] Error compiling bitcode!!!")
+
+
 def CompileKernelToBitcodeWithDistance():
+    profile = _arch_profile()
+    kernel_arch = profile["kernel_arch"]
+    boot_image_rel = profile["boot_image"]
+
     for datapoint in Config.datapoints:
-        caseIdx=datapoint['idx']
-        configPath=datapoint['config path']
-        tfmap=Config.ParseTargetFunctionsInfoFile(caseIdx)
-        
-        caseKernelRoot=Config.PrepareDir(Config.getInstrumentedKernelDirByCase(caseIdx))
-        
-        caseSrcDir=Config.getSrcDirByCase(caseIdx)
+        caseIdx = datapoint['idx']
+        configPath = datapoint['config path']
+        tfmap = Config.ParseTargetFunctionsInfoFile(caseIdx)
+
+        caseKernelRoot = Config.PrepareDir(Config.getInstrumentedKernelDirByCase(caseIdx))
+        caseSrcDir = Config.getSrcDirByCase(caseIdx)
+
         for xidx in tfmap.keys():
-            tempBuildDir=Config.PrepareDir(os.path.join(caseKernelRoot,"temp_build"))
-            targetFunction=tfmap[xidx][0]
-            Config.logging.info(f"[case {caseIdx} xidx {xidx}] Starting instrumenting kernel with distance")
-            dst_config=os.path.join(tempBuildDir,".config")
-            currentDistDir=Config.getDistanceResultDir(caseIdx,xidx)
-            
-            kcov_config = '''# SPDX-License-Identifier: GPL-2.0-only
-kcov-flags-$(CONFIG_CC_HAS_SANCOV_TRACE_PC) += -fsanitize-coverage=trace-pc,second -fsanitize-coverage-kernel-src-dir=%s -fsanitize-coverage-distance-dir=%s -fsanitize-coverage-target-function=%s
-kcov-flags-$(CONFIG_KCOV_ENABLE_COMPARISONS)    += -fsanitize-coverage=trace-cmp
-kcov-flags-$(CONFIG_GCC_PLUGIN_SANCOV)      += -fplugin=$(objtree)/scripts/gcc-plugins/sancov_plugin.so
+            tempBuildDir = Config.PrepareDir(os.path.join(caseKernelRoot, f"temp_build_{xidx}"))
+            targetFunction = tfmap[xidx][0]
+            Config.logging.info(
+                f"[case {caseIdx} arch {Config.TargetArch} xidx {xidx}] "
+                f"Instrumenting kernel via LLVM plugin ({Config.PassMode} mode)"
+            )
+            dst_config = os.path.join(tempBuildDir, ".config")
+            currentDistDir = Config.getDistanceResultDir(caseIdx, xidx)
+            blockMapFile = os.path.join(caseKernelRoot, f"block_map_{xidx}.tsv")
 
-export CFLAGS_KCOV := $(kcov-flags-y)
-    '''%(caseSrcDir, currentDistDir, targetFunction)
-            with open(os.path.join(caseSrcDir,"scripts/Makefile.kcov"), mode="w") as f:
-                f.write(kcov_config)
-            mk_cmd=f"cd {caseSrcDir}; make clean; make mrproper"
-            Config.ExecuteCMD(mk_cmd)
-            
-            shutil.copyfile(configPath,dst_config)
-            with open(dst_config,"a") as f:
-                f.write("\nCONFIG_UBSAN=n\n")
-                f.writelines("\nCONFIG_KCOV=y\n")
-                
-            compile_script = '''#!/bin/sh
-cd %s
-CC=\"%s\"
-make ARCH=x86_64 CC=$CC O=%s olddefconfig
-make ARCH=x86_64 CC=$CC O=%s -j%s
-    '''%(caseSrcDir, Config.ClangPath, tempBuildDir,tempBuildDir, Config.CPUNum)
+            shutil.copyfile(configPath, dst_config)
+            with open(dst_config, "a") as f:
+                f.write("\nCONFIG_UBSAN=n\nCONFIG_WERROR=n\nCONFIG_KCOV=y\n")
 
-            compile_script_path = os.path.join(currentDistDir, "distance_kernel_compile.sh")
+            compile_script = f'''#!/bin/sh
+set -e
+cd "{caseSrcDir}"
+export SYZDIRECT_MODE="{Config.PassMode}"
+export SYZDIRECT_KERNEL_SRC_DIR="{caseSrcDir}"
+export SYZDIRECT_DISTANCE_DIR="{currentDistDir}"
+export SYZDIRECT_TARGET_FUNCTION="{targetFunction}"
+export SYZDIRECT_BLOCK_MAP_FILE="{blockMapFile}"
+
+make ARCH={kernel_arch} LLVM=1 CC="{Config.ClangPath}" O="{tempBuildDir}" olddefconfig
+make ARCH={kernel_arch} LLVM=1 CC="{Config.ClangPath}" O="{tempBuildDir}" \
+    KCFLAGS="-fpass-plugin={Config.SyzDirectPassLib}" -j{Config.CPUNum}
+'''
+            compile_script_path = os.path.join(currentDistDir, f"distance_kernel_compile_{Config.TargetArch}.sh")
             with open(compile_script_path, mode="w") as f:
                 f.write(compile_script)
-            
-            Config.ExecuteBigCMD("chmod +x %s"%compile_script_path)
+
+            Config.ExecuteBigCMD(f"chmod +x {compile_script_path}")
             Config.ExecuteBigCMD(compile_script_path)
 
-            targetOutBzimage=os.path.join(tempBuildDir,"arch/x86/boot/bzImage")
-            targetVMLinux=os.path.join(tempBuildDir,"vmlinux")
-            if not os.path.exists(targetOutBzimage):
-                Config.logging.error(f"[case {caseIdx} xidx {xidx}] Fail to instrument kernel with distance!!! Please check!!!!")
+            targetOutImage = os.path.join(tempBuildDir, boot_image_rel)
+            targetVMLinux = os.path.join(tempBuildDir, "vmlinux")
+            if not os.path.exists(targetOutImage):
+                Config.logging.error(
+                    f"[case {caseIdx} arch {Config.TargetArch} xidx {xidx}] "
+                    f"Fail to instrument kernel (missing {targetOutImage})!!!"
+                )
                 continue
-        
-            
-            shutil.copyfile(targetVMLinux,os.path.join(caseKernelRoot,f"vmlinux_{xidx}"))
-            shutil.copyfile(targetOutBzimage,Config.getInstrumentedKernelImageByCaseAndXidx(caseIdx,xidx))
+
+            shutil.copyfile(targetVMLinux, os.path.join(caseKernelRoot, f"vmlinux_{xidx}"))
+            shutil.copyfile(targetOutImage, Config.getInstrumentedKernelImageByCaseAndXidx(caseIdx, xidx))
             shutil.rmtree(tempBuildDir)
-            Config.logging.info(f"[case {caseIdx} xidx {xidx}] Instrument kernel with distance succeed!")
-            
-            
-            
-    
-    
-    
+            Config.logging.info(
+                f"[case {caseIdx} arch {Config.TargetArch} xidx {xidx}] "
+                f"Instrument kernel with distance succeeded!"
+            )
+
 
 def IsCompilationSuccessfulByCase(caseBCDir):
-    bc_bzImage_path = os.path.join(caseBCDir, "arch/x86/boot/bzImage")
-    return os.path.exists(caseBCDir) and os.path.exists(bc_bzImage_path)
-        
-    
-    # return all fail cases, [] if all succeed
+    boot_image_rel = _arch_profile()["boot_image"]
+    bc_image_path = os.path.join(caseBCDir, boot_image_rel)
+    return os.path.exists(caseBCDir) and os.path.exists(bc_image_path)
+
+
 def IsCompilationSuccessful():
     return [
-        datapoint['idx'] for datapoint in Config.datapoints if not IsCompilationSuccessfulByCase(Config.getBitcodeDirByCase(datapoint['idx']))
+        datapoint['idx']
+        for datapoint in Config.datapoints
+        if not IsCompilationSuccessfulByCase(Config.getBitcodeDirByCase(datapoint['idx']))
     ]
