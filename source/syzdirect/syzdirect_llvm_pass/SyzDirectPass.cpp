@@ -336,7 +336,7 @@ llvmGetPassPluginInfo() {
   return {
       LLVM_PLUGIN_API_VERSION, "SyzDirectPass", "v2.0",
       [](PassBuilder &PB) {
-#if LLVM_VERSION_MAJOR >= 19
+#if LLVM_VERSION_MAJOR >= 20
         PB.registerOptimizerLastEPCallback(
             [](ModulePassManager &MPM, OptimizationLevel Level,
                ThinOrFullLTOPhase Phase) {
