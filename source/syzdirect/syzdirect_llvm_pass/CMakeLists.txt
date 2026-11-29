@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(SyzDirectPass LANGUAGES CXX)
+project(SyzDirectPass LANGUAGES C CXX)
 
 find_package(LLVM REQUIRED CONFIG)
 message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} in ${LLVM_DIR}")
