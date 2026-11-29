@@ -1,0 +1,13 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# CMake / LLVM / analyzer build directories
+source/syzdirect/syzdirect_llvm_pass/build/
+source/syzdirect/syzdirect_function_model/build/
+source/syzdirect/syzdirect_kernel_analysis/build/
+
+# External upstream Syzkaller checkout & fuzzing workdirs
+source/syzdirect/syzkaller_upstream/
+workdir/
+*.llbc
