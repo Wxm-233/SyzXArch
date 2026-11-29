@@ -4,6 +4,7 @@
 #include <regex>
 #include <llvm/IR/Operator.h>
 #include <queue>
+#include <cmath>
 #include "Common.h"
 
 

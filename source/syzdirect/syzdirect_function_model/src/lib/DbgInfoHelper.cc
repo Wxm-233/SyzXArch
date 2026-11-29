@@ -8,6 +8,7 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/CallGraph.h>
+#include <llvm/BinaryFormat/Dwarf.h>
 #include "llvm/IR/Function.h"
 #include "llvm/Support/raw_ostream.h"  
 #include "llvm/IR/InstrTypes.h"
