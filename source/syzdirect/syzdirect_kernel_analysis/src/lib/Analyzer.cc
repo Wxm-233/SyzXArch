@@ -393,8 +393,8 @@ bool findConstInSwitch(vector<pair<Function*, Instruction*>> &callTrace, string 
 						//  br label %883, !dbg !12804
 						// the line number is incorrect, so we need to find the correct line number using the next block of nextB
 						bool specialCase = false;
-						if (nextB->getInstList().size() == 2) {
-							Instruction* I = &nextB->getInstList().front();
+						if (nextB->size() == 2) {
+							Instruction* I = &nextB->front();
 							if (CallInst* CI = dyn_cast<CallInst>(I)) {
 								Function* calledF = CI->getCalledFunction();
 								if (calledF && calledF->getName().str() == "__sanitizer_cov_trace_pc") {
