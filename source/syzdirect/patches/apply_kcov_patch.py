@@ -291,14 +291,16 @@ def patch_kcov_c(path: str) -> None:
         raise RuntimeError(f"Could not find KCOV_INIT_TRACE size check in {path}")
     src = src.replace(old_init_check, new_init_check, 1)
 
-    old_remote_check = "if (remote_arg->area_size > LONG_MAX / sizeof(unsigned long))"
+    remote_check_re = re.compile(
+        r"if\s*\(\s*(?:\(unsigned long\)\s*)?remote_arg->area_size\s*>\s*\n?\s*LONG_MAX\s*/\s*sizeof\(unsigned long\)\s*\)"
+    )
     new_remote_check = (
-        "if (remote_arg->area_size > LONG_MAX / sizeof(unsigned long) ||\n"
+        "if ((unsigned long)remote_arg->area_size > LONG_MAX / sizeof(unsigned long) ||\n"
         "\t\t    remote_arg->area_size < SYZDIRECT_HDR_WORDS + 2)"
     )
-    if old_remote_check not in src:
+    if not remote_check_re.search(src):
         raise RuntimeError(f"Could not find KCOV_REMOTE_ENABLE area_size check in {path}")
-    src = src.replace(old_remote_check, new_remote_check, 1)
+    src = remote_check_re.sub(new_remote_check, src, count=1)
 
     # 4. Update kcov_remote_start() area reset
     old_reset = "\t/* Reset coverage size. */\n\t*(u64 *)area = 0;"

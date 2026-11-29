@@ -7,6 +7,13 @@ def _arch_profile():
     return Config.ARCH_PROFILES[Config.TargetArch]
 
 
+def _llvm_make_flag():
+    base = os.path.basename(Config.ClangPath)
+    if base.startswith("clang-"):
+        return f"LLVM={base[len('clang'):]}"
+    return "LLVM=1"
+
+
 def PrepareSourceCode():
     for datapoint in Config.datapoints:
         caseIdx = datapoint['idx']
@@ -83,10 +90,11 @@ exec "$CLANG" "$@"
             f.writelines([f"{c}=n\n" for c in DisabledConfigs])
             f.write("\nCONFIG_KCOV=y\nCONFIG_DEBUG_INFO=y\nCONFIG_DEBUG_INFO_DWARF4=y\n")
 
+        llvm_flag = _llvm_make_flag()
         compile_command = (
             f"cd {Config.getSrcDirByCase(caseIdx)} && "
-            f"make ARCH={kernel_arch} LLVM=1 CC='{Config.EmitScriptPath}' O={caseBCDir} olddefconfig && "
-            f"make ARCH={kernel_arch} LLVM=1 CC='{Config.EmitScriptPath}' O={caseBCDir} -j{Config.CPUNum}"
+            f"make ARCH={kernel_arch} {llvm_flag} CC='{Config.EmitScriptPath}' O={caseBCDir} olddefconfig && "
+            f"make ARCH={kernel_arch} {llvm_flag} CC='{Config.EmitScriptPath}' O={caseBCDir} -j{Config.CPUNum}"
         )
         os.system(compile_command)
         if IsCompilationSuccessfulByCase(caseBCDir):
@@ -123,6 +131,7 @@ def CompileKernelToBitcodeWithDistance():
             with open(dst_config, "a") as f:
                 f.write("\nCONFIG_UBSAN=n\nCONFIG_WERROR=n\nCONFIG_KCOV=y\n")
 
+            llvm_flag = _llvm_make_flag()
             compile_script = f'''#!/bin/sh
 set -e
 cd "{caseSrcDir}"
@@ -132,8 +141,8 @@ export SYZDIRECT_DISTANCE_DIR="{currentDistDir}"
 export SYZDIRECT_TARGET_FUNCTION="{targetFunction}"
 export SYZDIRECT_BLOCK_MAP_FILE="{blockMapFile}"
 
-make ARCH={kernel_arch} LLVM=1 CC="{Config.ClangPath}" O="{tempBuildDir}" olddefconfig
-make ARCH={kernel_arch} LLVM=1 CC="{Config.ClangPath}" O="{tempBuildDir}" \
+make ARCH={kernel_arch} {llvm_flag} O="{tempBuildDir}" olddefconfig
+make ARCH={kernel_arch} {llvm_flag} O="{tempBuildDir}" \
     KCFLAGS="-fpass-plugin={Config.SyzDirectPassLib}" -j{Config.CPUNum}
 '''
             compile_script_path = os.path.join(currentDistDir, f"distance_kernel_compile_{Config.TargetArch}.sh")
