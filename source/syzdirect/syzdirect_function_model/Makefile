@@ -1,36 +1,40 @@
-CUR_DIR = $(shell pwd)
-# LLVM_BUILD := /path/to/your/llvm/toolchain
-ANALYZER_DIR := ${CURDIR}/src
-ANALYZER_BUILD := ${CURDIR}/build
+CUR_DIR := $(CURDIR)
+ANALYZER_DIR := $(CUR_DIR)/src
+ANALYZER_BUILD := $(CUR_DIR)/build
 
-
-UNAME := $(shell uname)
-ifeq ($(UNAME), Linux)
-	NPROC := ${shell nproc}
+ifdef LLVM_BUILD
+	LLVM_CONFIG ?= $(LLVM_BUILD)/bin/llvm-config
+	CC ?= $(LLVM_BUILD)/bin/clang
+	CXX ?= $(LLVM_BUILD)/bin/clang++
 else
-	NPROC := ${shell sysctl -n hw.ncpu}
+	LLVM_CONFIG ?= $(shell which llvm-config-19 llvm-config-18 llvm-config 2>/dev/null | head -n 1)
+	CC ?= $(shell which clang-19 clang-18 clang gcc 2>/dev/null | head -n 1)
+	CXX ?= $(shell which clang++-19 clang++-18 clang++ g++ 2>/dev/null | head -n 1)
 endif
 
-CC := ${LLVM_BUILD}/bin/clang
-CXX := ${LLVM_BUILD}/bin/clang++
+LLVM_DIR ?= $(shell $(LLVM_CONFIG) --cmakedir 2>/dev/null)
+UNAME := $(shell uname)
+ifeq ($(UNAME), Linux)
+	NPROC := $(shell nproc)
+else
+	NPROC := $(shell sysctl -n hw.ncpu 2>/dev/null || echo 4)
+endif
 
 build_analyzer_func = \
-		(mkdir -p ${2} \
-		&& cd ${2} \
-		&& LLVM_TOOLS_BINARY_DIR=${LLVM_BUILD}/bin \
-			LLVM_LIBRARY_DIRS=${LLVM_BUILD}/lib \
-			LLVM_INCLUDE_DIRS=${LLVM_BUILD}/include \
-			CC=${CC} CXX=${CXX} \
-			cmake ${1}	\
+	(test -n "$(LLVM_DIR)" || (echo "Error: Could not find llvm-config (set LLVM_CONFIG or LLVM_BUILD)"; exit 1)) && \
+	(mkdir -p $(2) \
+		&& cd $(2) \
+		&& CC=$(CC) CXX=$(CXX) \
+			cmake $(1) \
 				-DCMAKE_BUILD_TYPE=Release \
-				-DLLVM_ENABLE_ASSERTIONS=ON \
-				-DCMAKE_CXX_FLAGS_RELEASE="-std=c++17 -fno-rtti -fpic -g" \
-		&& make -j${NPROC})
+				-DLLVM_DIR=$(LLVM_DIR) \
+				-DCMAKE_CXX_FLAGS_RELEASE="-std=c++17 -fno-rtti -fPIC -g" \
+		&& make -j$(NPROC))
 
 all: interface_generator
 
 interface_generator:
-	$(call build_analyzer_func, ${ANALYZER_DIR}, ${ANALYZER_BUILD})
+	$(call build_analyzer_func,$(ANALYZER_DIR),$(ANALYZER_BUILD))
 
 clean:
-	rm -rf ${ANALYZER_BUILD}
+	rm -rf $(ANALYZER_BUILD)

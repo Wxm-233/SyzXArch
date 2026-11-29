@@ -100,14 +100,14 @@ void FopsFinderPass::MapSyscallArgToFunctionArg(Function* function) {
             if (auto callInst = dyn_cast<CallInst>(user)) {
                 if (CallSiteSyscallArgMap.find(callInst) == CallSiteSyscallArgMap.end()) {
                     CallSiteSyscallArgMap[callInst] = vector<int>();
-                    for (int i = 0; i < callInst->getNumArgOperands(); i++) {
+                    for (int i = 0; i < callInst->arg_size(); i++) {
                         auto operand = dyn_cast<Value>(callInst->getArgOperand(i));
                         CallSiteSyscallArgMap[callInst].push_back(valueMap[operand]);
                     }
                 }
                 else
                 {
-                    for(int i = 0; i < callInst->getNumArgOperands(); i++)
+                    for(int i = 0; i < callInst->arg_size(); i++)
                     {
                         auto operand = dyn_cast<Value>(callInst->getArgOperand(i));
                         CallSiteSyscallArgMap[callInst][i] = valueMap[operand];

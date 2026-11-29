@@ -33,6 +33,7 @@
 #include <boost/algorithm/string/predicate.hpp>
 
 #include "Analyzer.h"
+#include "OpaquePtrCompat.h"
 #include "CallGraph.h"
 #include "Constraint.h"
 #include "Config.h"
@@ -162,7 +163,9 @@ bool isSyscall(Function* F) {
 		if (startsWith(FuncName, "__do_sys_") || startsWith(FuncName, "__se_sys_")) {
 			return true;
 		}
-		if (startsWith(FuncName, "__x64_sys_")) {
+		if (startsWith(FuncName, "__x64_sys_") ||
+		    startsWith(FuncName, "__arm64_sys_") ||
+		    startsWith(FuncName, "__riscv_sys_")) {
 			return true;
 		}
 	}
@@ -177,6 +180,9 @@ string getSyscallName(Function* F) {
 		}
 		if (startsWith(FuncName, "__x64_sys_")) {
 			return FuncName.substr(10);
+		}
+		if (startsWith(FuncName, "__arm64_sys_") || startsWith(FuncName, "__riscv_sys_")) {
+			return FuncName.substr(12);
 		}
 	}
 	return "";
@@ -546,13 +552,9 @@ void findConstFromIf(vector<pair<Function*, Instruction*>> &callTrace, set<pair<
 			for (BasicBlock::iterator I = BB->begin(),
 									 IE = BB->end(); I != IE; ++I) {
 				if (LoadInst *LI = dyn_cast<LoadInst>(&*I)) {
-					auto oriType = LI->getType();
-					int id=0;
-					while (oriType->isPointerTy()) {
-						oriType = oriType->getPointerElementType();
-						id++;
-					}
-					if (!oriType->isStructTy() || oriType->getStructName() != "struct.nlattr" || id!=2)
+					unsigned id = 0;
+					string structName = syzdirect::inferValueStructName(LI, id);
+					if (structName != "struct.nlattr" || id != 2)
 						continue;
 					ArrayRoot=LI;
 
@@ -566,13 +568,9 @@ void findConstFromIf(vector<pair<Function*, Instruction*>> &callTrace, set<pair<
 //  what if the argument itself is nlattr**?
 		if (!ArrayRoot){
 			for(auto& arg: F->args()){
-				auto argType = arg.getType();
-				int id=0;
-				while (argType->isPointerTy()) {
-					argType = argType->getPointerElementType();
-					id++;
-				}
-				if (!argType->isStructTy() || argType->getStructName() != "struct.nlattr" || id!=2)
+				unsigned id = 0;
+				string structName = syzdirect::inferValueStructName(&arg, id);
+				if (structName != "struct.nlattr" || id != 2)
 					continue;
 				ArrayRoot=&arg;
 			}
@@ -1110,7 +1108,7 @@ map<string, BasicBlock*> NewParseDataset(){
 	}
 	std::error_code OutErrorInfo;
 	if(DuplicateCases.size()>0){
-		raw_fd_ostream DuplicatePoints(StringRef("./duplicate_points.txt"),OutErrorInfo, sys::fs::CD_CreateAlways);
+		raw_fd_ostream DuplicatePoints(StringRef("./duplicate_points.txt"),OutErrorInfo, sys::fs::OF_None);
 		for(auto p: DuplicateCases){
 			string xidx=p.first;
 			DuplicatePoints << "xidx: " << p.first << "\n";
@@ -1212,18 +1210,18 @@ int main(int argc, char **argv) {
 	std::error_code OutErrorInfo;
 
 	loadSyscallFile();
-	raw_fd_ostream shrinkOutput(StringRef("./syscall_shrink.txt"), OutErrorInfo, sys::fs::CD_CreateAlways);
+	raw_fd_ostream shrinkOutput(StringRef("./syscall_shrink.txt"), OutErrorInfo, sys::fs::OF_None);
 
 
 	ConstraintPass CtPass(&GlobalCtx);
 	CtPass.run(GlobalCtx.Modules);
 
-	raw_fd_ostream targetFunctionInfoFile(StringRef("./target_functions_info.txt"), OutErrorInfo, sys::fs::CD_CreateAlways);
+	raw_fd_ostream targetFunctionInfoFile(StringRef("./target_functions_info.txt"), OutErrorInfo, sys::fs::OF_None);
 
 
 	// for debug
-	// raw_fd_ostream calleeFile(StringRef("./callee.txt"), OutErrorInfo, sys::fs::CD_CreateAlways);
-	// raw_fd_ostream callerFile(StringRef("./caller.txt"), OutErrorInfo, sys::fs::CD_CreateAlways);
+	// raw_fd_ostream calleeFile(StringRef("./callee.txt"), OutErrorInfo, sys::fs::OF_None);
+	// raw_fd_ostream callerFile(StringRef("./caller.txt"), OutErrorInfo, sys::fs::OF_None);
 
 	// calleeFile << "===callees info===" << "\n";
 	// for (auto item: GlobalCtx.Callees) {
@@ -1242,7 +1240,7 @@ int main(int argc, char **argv) {
 	// }
 
 
-	raw_fd_ostream OutputJ(StringRef("./CompactOutput.json"), OutErrorInfo, sys::fs::CD_CreateAlways);
+	raw_fd_ostream OutputJ(StringRef("./CompactOutput.json"), OutErrorInfo, sys::fs::OF_None);
  	json::OStream J(OutputJ,4);
 
  	struct OutputFrame{

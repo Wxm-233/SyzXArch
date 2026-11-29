@@ -5,6 +5,7 @@
 
 #include "TypeInitializer.h"
 #include "Common.h"
+#include "OpaquePtrCompat.h"
 // map type* to global value name
 map<Type*, string> TypeValueMap;
 
@@ -47,8 +48,8 @@ bool TypeInitializerPass::doInitialization(Module *M) {
 				if (!VI->hasName())
 					continue;
 				Type *VT = VI->getType();
-				while(VT && VT->isPointerTy())
-					VT = VT->getPointerElementType();
+				if (VT && VT->isPointerTy())
+					VT = syzdirect::inferPointeeType(VI);
 				if (!VT)
 					continue;
 

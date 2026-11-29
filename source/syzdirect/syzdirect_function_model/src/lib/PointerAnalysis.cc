@@ -133,7 +133,7 @@ void PointerAnalysisPass::detectAliasPointers(Function *F,
 			addr1Set.insert(SI->getPointerOperand());
 		}
 		else if ( CallInst *CI = dyn_cast<CallInst>(I)) {
-			for (unsigned j = 0, ej = CI->getNumArgOperands();
+			for (unsigned j = 0, ej = CI->arg_size();
 					j < ej; ++j) {
 				Value *Arg = CI->getArgOperand(j);
 

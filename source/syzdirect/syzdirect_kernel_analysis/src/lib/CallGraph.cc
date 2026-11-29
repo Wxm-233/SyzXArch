@@ -34,6 +34,7 @@
 #include "llvm/IR/IRBuilder.h"
 
 #include "CallGraph.h"
+#include "OpaquePtrCompat.h"
 #include "Config.h"
 #include "Common.h"
 
@@ -96,12 +97,21 @@ void CallGraphPass::findCalleesWithType(CallInst *CI, FuncSet &S) {
 			// makes the equality evaluation of two types from
 			// two modules very hard, which is actually done
 			// at link time by the linker.
-			while (DefinedTy->isPointerTy() && ActualTy->isPointerTy()) {
-				DefinedTy = DefinedTy->getPointerElementType();
-				ActualTy = ActualTy->getPointerElementType();
+			// Under LLVM 17+ opaque pointers, pointer types compare equal (ptr == ptr).
+			// When debug/IR struct names are recoverable, verify compatibility; otherwise
+			// conservatively allow pointer matches (equivalent to the prior Int8PtrTy fallback).
+			if (DefinedTy->isPointerTy() && ActualTy->isPointerTy()) {
+				unsigned DefDepth = 0, ActDepth = 0;
+				std::string DefStruct = syzdirect::inferValueStructName(&*FI, DefDepth);
+				std::string ActStruct = syzdirect::inferValueStructName(*AI, ActDepth);
+				if (!DefStruct.empty() && !ActStruct.empty() && DefStruct != ActStruct) {
+					Matched = false;
+					break;
+				}
+				continue;
 			}
 			if (DefinedTy->isStructTy() && ActualTy->isStructTy() &&
-					(DefinedTy->getStructName().equals(ActualTy->getStructName())))
+					(DefinedTy->getStructName() == ActualTy->getStructName()))
 				continue;
 			if (DefinedTy->isIntegerTy() && ActualTy->isIntegerTy() &&
 					DefinedTy->getIntegerBitWidth() == ActualTy->getIntegerBitWidth())
@@ -314,15 +324,16 @@ bool CallGraphPass::typeConfineInStore(StoreInst *SI) {
 
 	// Cast 2: value-based store
 	// A composite-type object is stored
-	Type *EPTy = dyn_cast<PointerType>(PO->getType())->getElementType();
+	Type *EPTy = syzdirect::inferPointeeType(PO);
 	Type *VTy = VO->getType();
 	if (isCompositeType(VTy)) {
-		if (isCompositeType(EPTy)) {
+		if (EPTy && isCompositeType(EPTy)) {
 			typeConfineMap[typeHash(EPTy)].insert(typeHash(VTy));
 			return true;
 		}
 		else {
-			escapeType(EPTy);
+			if (EPTy)
+				escapeType(EPTy);
 			return false;
 		}
 	}
@@ -330,19 +341,17 @@ bool CallGraphPass::typeConfineInStore(StoreInst *SI) {
 	// Case 3: reference (i.e., pointer)-based store
 	if (isa<ConstantPointerNull>(VO))
 		return false;
-	// FIXME: Get the correct types
-	PointerType *PVTy = dyn_cast<PointerType>(VO->getType());
-	if (!PVTy)
+	if (!VO->getType()->isPointerTy())
 		return false;
 
-	Type *EVTy = PVTy->getElementType();
+	Type *EVTy = syzdirect::inferPointeeType(VO);
 
 	// Store something to a field of a composite-type object
 	Type *STy;
 	int Idx;
 	if (nextLayerBaseType(PO, STy, Idx, DL)) {
 		// The value operand is a pointer to a composite-type object
-		if (isCompositeType(EVTy)) {
+		if (EVTy && isCompositeType(EVTy)) {
 			typeConfineMap[typeIdxHash(STy,
 					Idx)].insert(typeHash(EVTy)); 
 			return true;
@@ -375,9 +384,9 @@ bool CallGraphPass::typeConfineInCast(CastInst *CastI) {
 
 	if (!FromTy->isPointerTy() || !ToTy->isPointerTy())
 		return false;
-	Type *EToTy = dyn_cast<PointerType>(ToTy)->getElementType();
-	Type *EFromTy = dyn_cast<PointerType>(FromTy)->getElementType();
-	if (isCompositeType(EToTy) && isCompositeType(EFromTy)) {
+	Type *EToTy = syzdirect::inferPointeeType(ToV);
+	Type *EFromTy = syzdirect::inferPointeeType(FromV);
+	if (EToTy && EFromTy && isCompositeType(EToTy) && isCompositeType(EFromTy)) {
 		transitType(EToTy, EFromTy);
 		return true;
 	}
@@ -420,9 +429,8 @@ Value *CallGraphPass:: nextLayerBaseType(Value *V, Type * &BTy,
 	// Case 1: GetElementPtrInst
 	if (GetElementPtrInst *GEP 
 			= dyn_cast<GetElementPtrInst>(V)) {
-		Type *PTy = GEP->getPointerOperand()->getType();
-		Type *Ty = PTy->getPointerElementType();
-		if ((Ty->isStructTy() || Ty->isArrayTy() || Ty->isVectorTy()) 
+		Type *Ty = GEP->getSourceElementType();
+		if (Ty && (Ty->isStructTy() || Ty->isArrayTy() || Ty->isVectorTy()) 
 				&& GEP->hasAllConstantIndices()) {
 			BTy = Ty;
 			User::op_iterator ie = GEP->idx_end();
@@ -525,7 +533,7 @@ bool CallGraphPass::doInitialization(Module *M) {
 
 	DL = &(M->getDataLayout());
 	CurrentLayout = DL;
-	Int8PtrTy = Type::getInt8PtrTy(M->getContext());
+	Int8PtrTy = PointerType::getUnqual(M->getContext());
 	IntPtrTy = DL->getIntPtrType(M->getContext());
 
 	//
@@ -575,7 +583,7 @@ bool CallGraphPass::doInitialization(Module *M) {
 			// External linkage always ends up with the function name.
 			StringRef FName = F.getName();
 			// Special case: make the names of syscalls consistent.
-			if (FName.startswith("SyS_"))
+			if (FName.starts_with("SyS_"))
 				FName = StringRef("sys_" + FName.str().substr(4));
 
 			// Map functions to their names.
@@ -659,7 +667,7 @@ bool CallGraphPass::doModulePass(Module *M) {
 						// Call external functions
 						if (CF->empty()) {
 							StringRef FName = CF->getName();
-							if (FName.startswith("SyS_"))
+							if (FName.starts_with("SyS_"))
 								FName = StringRef("sys_" + FName.str().substr(4));
               if (Function *GF = Ctx->GlobalFuncs[static_cast<string>(FName.str())])
                 CF = GF;

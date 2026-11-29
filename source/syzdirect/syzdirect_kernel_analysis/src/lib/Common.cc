@@ -590,17 +590,17 @@ void getRawSourceCodeLine(Value *V, string &line, unsigned LineNo) {
 }
 
 bool compareWithWrapper(Function *wrapper, Value *val,bool flag) {
-    if (wrapper->getName().equals("IS_ERR")) {
+    if (wrapper->getName() == "IS_ERR") {
         if(flag){
             return true;
         }
         CallInst *ca = dyn_cast<CallInst>(val);
         if (ca) {
             if (ca->getCalledFunction()) {
-                if (ca->getCalledFunction()->getName().equals("ERR_PTR")) {
+                if (ca->getCalledFunction()->getName() == "ERR_PTR") {
                     return true;
                 }
-                if (ca->getCalledFunction()->getName().equals("ERR_CAST")) {
+                if (ca->getCalledFunction()->getName() == "ERR_CAST") {
                     return true;
                 }
             }
@@ -617,17 +617,17 @@ bool compareWithWrapper(Function *wrapper, Value *val,bool flag) {
             }
         }
         return false;
-    }else if(wrapper->getName().equals("IS_ERR_OR_NULL")){
+    }else if(wrapper->getName() == "IS_ERR_OR_NULL"){
         if(flag){
             return true;
         }
         CallInst *ca = dyn_cast<CallInst>(val);
         if (ca) {
             if (ca->getCalledFunction()) {
-                if (ca->getCalledFunction()->getName().equals("ERR_PTR")) {
+                if (ca->getCalledFunction()->getName() == "ERR_PTR") {
                     return true;
                 }
-                if (ca->getCalledFunction()->getName().equals("ERR_CAST")) {
+                if (ca->getCalledFunction()->getName() == "ERR_CAST") {
                     return true;
                 }
             }

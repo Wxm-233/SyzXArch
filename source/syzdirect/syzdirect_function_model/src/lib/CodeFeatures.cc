@@ -34,6 +34,7 @@
 #include <stack>
 
 #include "CodeFeatures.h"
+#include "OpaquePtrCompat.h"
 #include "Utils.h"
 
 #include "ArgMapParser.h"
@@ -804,7 +805,7 @@ std::vector<CMDConst*> getTargetBlockByArg(Function* F, unsigned argIdx, std::ma
                     if(traceAnd && traceOp->andOps.size() > 0)
                         continue;
                     int targetIdx = -1;
-                    for(int i = 0; i < callInst->getNumArgOperands(); i++)
+                    for(int i = 0; i < callInst->arg_size(); i++)
                     {
                         if(callInst->getArgOperand(i) == toFind)
                         {
@@ -1012,7 +1013,7 @@ std::vector<CMDConst*> getTargetBlockByValuePtr(Function* F, Value* value, std::
                 {
                     CallInst* callInst = dyn_cast<CallInst>(I);
                     int targetIdx = -1;
-                    for(int i = 0; i < callInst->getNumArgOperands(); i++)
+                    for(int i = 0; i < callInst->arg_size(); i++)
                     {
                         if(callInst->getArgOperand(i) == toFind)
                         {
@@ -1184,7 +1185,7 @@ std::vector<CMDConst*> getTargetBlockByArg(Function* F, unsigned argIdx, std::ma
                     if(traceAnd && traceOp->andOps.size() > 0)
                         continue;
                     int targetIdx = -1;
-                    for(int i = 0; i < callInst->getNumArgOperands(); i++)
+                    for(int i = 0; i < callInst->arg_size(); i++)
                     {
                         if(callInst->getArgOperand(i) == toFind)
                         {
@@ -2361,10 +2362,10 @@ void handleAutofsDevIoctl(Function* targetFunction, InfoItem* info, raw_fd_ostre
         {
             if(!gepInst->getResultElementType()->isPointerTy())
                 continue;
-            if(gepInst->getResultElementType()->getPointerElementType()->isFunctionTy())
+            if(syzdirect::gepAccessesFunctionPtrArray(gepInst))
             {
                 Value* src = gepInst->getOperand(0);
-                if(GlobalVariable* g = dyn_cast<GlobalVariable>(src))
+                if(GlobalVariable* g = syzdirect::stripToGlobalVar(src))
                 {
                     targetGlobalVar = g;
                     break;
@@ -2605,7 +2606,7 @@ void testFindBlocks(Function* F)
 {
     std::error_code OutErrorInfo;
     std::string funcName = F->getName().str();
-    raw_fd_ostream blocksFile(StringRef("./" + funcName + "_target_blocks.txt"), OutErrorInfo, sys::fs::CD_CreateAlways);
+    raw_fd_ostream blocksFile(StringRef("./" + funcName + "_target_blocks.txt"), OutErrorInfo, sys::fs::OF_None);
     outs() << "Function: " << funcName << "\n";
     outputBlocks(getTargetBlocksInFunc(F), blocksFile);
 }

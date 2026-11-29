@@ -461,7 +461,7 @@ void DataFlowAnalysis::findSourceCV(Value *V, set<Value *> &SourceSet,
 		bool FoundCaller = false;
 		for (CallInst *Caller : Ctx->Callers[A->getParent()]) {
 			if (Caller) {
-				if (A->getArgNo() >= Caller->getNumArgOperands())
+				if (A->getArgNo() >= Caller->arg_size())
 					continue;
 				Value *Arg = Caller->getArgOperand(A->getArgNo());
 				if (!Arg)
@@ -625,7 +625,7 @@ void DataFlowAnalysis::findInFuncSourceCV(Value *V, set<Value *> &SourceSet,
         }
         // Explicit handling of overflow operations, treat as binary operator
         if (CF->getName().contains("with.overflow")) {
-            for (unsigned int i = 0; i < CI->getNumArgOperands(); ++i)
+            for (unsigned int i = 0; i < CI->arg_size(); ++i)
                 findInFuncSourceCV(CF->getOperand(i), SourceSet, CVSet, TrackedSet);
             return;
         }else{
@@ -769,7 +769,7 @@ void DataFlowAnalysis::findSources(Value *V, set<Value *> &SrcSet) {
 
 		// Explicit handling of overflow operations, treat as binary operator
 		if (CF->getName().contains("with.overflow")) {
-			for (unsigned int i = 0; i < CI->getNumArgOperands(); ++i)
+			for (unsigned int i = 0; i < CI->arg_size(); ++i)
 				findSources(CI->getArgOperand(i), SrcSet);
 			return;
 		}

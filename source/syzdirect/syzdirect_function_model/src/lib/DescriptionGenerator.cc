@@ -1,6 +1,7 @@
 #include <boost/format.hpp>
 
 #include "DescriptionGenerator.h"
+#include "OpaquePtrCompat.h"
 
 #include "CodeFeatures.h"
 
@@ -262,7 +263,8 @@ string Generator::ExtractType(Type* Ty) {
     } else if (Ty->isFloatTy()) {
         return "float32";
     } else if (Ty->isPointerTy()) {
-        return str(boost::format("ptr[inout, %s]") % ExtractType(Ty->getPointerElementType()));
+        // Under opaque pointers, pointer element type is no longer encoded in llvm::Type.
+        return "ptr[inout, array[int8]]";
     } else if (Ty->isArrayTy()) {
         auto elemType = ExtractType(Ty->getArrayElementType());
         auto elemNum = Ty->getArrayNumElements();
@@ -281,19 +283,8 @@ string Generator::ExtractType(Type* Ty) {
 void Generator::ExtractStructure(string structName, StructType* structType) {
     auto structure = new vector<pair<string, string>>;
 
-    for (int i = 0; i < structType->getStructNumElements(); i++) {
+    for (unsigned i = 0; i < structType->getStructNumElements(); i++) {
         auto Ty = structType->getStructElementType(i);
-        if (Ty->isPointerTy()) {
-            auto ptrTy = cast<PointerType>(Ty);
-            auto pointedTy = ptrTy->getPointerElementType();
-            if (pointedTy->isStructTy()) {
-                auto structTy = cast<StructType>(pointedTy);
-                auto pointedStructName = structTy->getStructName().substr(7).str(); 
-                if (pointedStructName != structName) {
-                    ExtractStructure(pointedStructName, structTy);
-                }
-            }
-        }
         auto structFieldMap = Ctx->StructFieldIdx[structName];
         for (auto item: structFieldMap) {
             auto fieldName = item.first;
@@ -346,8 +337,7 @@ void BasicBlockConstraint::SetConstraintToSyscall(SyscallInstance* instance) {
 
     // get alias of the copy_from_user dest
     // prev
-    for (auto iter = func->getBasicBlockList().rbegin(); iter != func->getBasicBlockList().rend(); iter++) {
-        auto &BB = *iter;
+    for (auto &BB : llvm::reverse(*func)) {
         for (auto instIter = BB.rbegin(); instIter != BB.rend(); instIter++) {
             auto &I = *instIter;
             if (auto castInst = dyn_cast<CastInst>(&I)) {
@@ -376,11 +366,10 @@ void BasicBlockConstraint::SetConstraintToSyscall(SyscallInstance* instance) {
     for (auto item: dstValueSet) {
         outs() << *item << "\n";    
         if (item->getType()->isPointerTy()) {
-            auto PETy = item->getType()->getPointerElementType();
-            if (PETy->isStructTy()) {
+            auto PETy = syzdirect::inferPointeeType(item);
+            if (PETy && PETy->isStructTy()) {
                 structTys.insert(PETy);
             }
-            // outs() << "structTy: " << *structTy << "\n";  
         }
     }
 

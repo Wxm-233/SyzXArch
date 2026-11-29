@@ -181,7 +181,7 @@ void CommonSyscallExtractorPass::GetStringCmpInFuncArgImpl(Function* func, int a
                     auto callees = Ctx->Callees[callInst];
                     for (auto callee: callees) {
                         for (int i = 0; i < callee->arg_size(); i++) {
-                            if (i >= callInst->getNumArgOperands()) {
+                            if (i >= callInst->arg_size()) {
                                 break;
                             }
                             auto argx = callInst->getArgOperand(i);

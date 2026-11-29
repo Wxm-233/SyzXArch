@@ -333,7 +333,7 @@ void DistanceCal::outputBlocksDistance(string OutputDir, string bclListBaseDir) 
         }
         //output format: xxx-xxx-xxx.dist
         string distanceFileName = OutputDir + "/" + moduleName + ".dist";
-        raw_fd_ostream *moduleFD = new raw_fd_ostream(StringRef(distanceFileName), OutErrorInfo, sys::fs::CD_CreateAlways);
+        raw_fd_ostream *moduleFD = new raw_fd_ostream(StringRef(distanceFileName), OutErrorInfo, sys::fs::OF_None);
         for (auto F: item.second) {
             string funcName = static_cast<string>(F->getName());
             

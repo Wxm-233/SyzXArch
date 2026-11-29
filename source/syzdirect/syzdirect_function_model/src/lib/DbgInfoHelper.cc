@@ -83,6 +83,14 @@ void collectMetadata(MDNode *N) {
 bool DbgInfoHelperPass::doModulePass(Module * M) {
 
     AllMDNodes.clear();
+    // Use DebugInfoFinder so LLVM 19+ DbgVariableRecord debug info is captured
+    // in addition to legacy llvm.dbg.* intrinsic calls.
+    DebugInfoFinder DIF;
+    DIF.processModule(*M);
+    for (DIType *T : DIF.types()) {
+        collectMetadata(T);
+    }
+
     SmallVector<pair<unsigned int, MDNode*>> MDForInst;
     for (auto mi = M->begin(), ei = M->end(); mi != ei; mi++) {
         Function& func = *mi;
@@ -90,8 +98,8 @@ bool DbgInfoHelperPass::doModulePass(Module * M) {
             for (auto &I: BB) {
                 if (auto callInst = dyn_cast<CallInst>(&I)) {
                     auto f = callInst->getCalledFunction();
-                    if (f && f->hasName() && (f->getName().startswith("llvm."))) {
-                        for (auto i = 0; i < I.getNumOperands(); i++) {
+                    if (f && f->hasName() && (f->getName().starts_with("llvm."))) {
+                        for (unsigned i = 0; i < I.getNumOperands(); i++) {
                             auto MV = dyn_cast<MetadataAsValue>(I.getOperand(i));
                             if (MV) {
                                 auto MD = dyn_cast<MDNode>(MV->getMetadata());

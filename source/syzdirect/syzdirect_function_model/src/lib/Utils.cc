@@ -23,6 +23,7 @@
 #include "llvm/IR/IRBuilder.h"
 
 #include "Utils.h"
+#include "OpaquePtrCompat.h"
 #include "Config.h"
 #include "Common.h"
 
@@ -146,9 +147,7 @@ vector<GetElementPtrInst*> getGepInstByStructName(Function* F, StringRef srcType
                 {
                     continue;
                 }
-                if(!gepInst->getResultElementType()->getPointerElementType()->isStructTy())
-                    continue;
-                if(gepInst->getResultElementType()->getPointerElementType()->getStructName() == resTypeName)
+                if(syzdirect::gepFieldMatchesStructPtr(gepInst, resTypeName))
                     res.push_back(gepInst);
 
             }

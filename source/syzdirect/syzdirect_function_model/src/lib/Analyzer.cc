@@ -402,8 +402,8 @@ int main(int argc, char **argv) {
   getNetDeviceNameByAllocNetdev();
 
   std::error_code OutErrorInfo;
-  raw_fd_ostream calleeFile(StringRef("./callee.txt"), OutErrorInfo, sys::fs::CD_CreateAlways);
-  raw_fd_ostream callerFile(StringRef("./caller.txt"), OutErrorInfo, sys::fs::CD_CreateAlways);
+  raw_fd_ostream calleeFile(StringRef("./callee.txt"), OutErrorInfo, sys::fs::OF_None);
+  raw_fd_ostream callerFile(StringRef("./caller.txt"), OutErrorInfo, sys::fs::OF_None);
 
   // calleeFile << "===callees info===" << "\n";
   // for (auto item: GlobalCtx.Callees) {
@@ -694,9 +694,9 @@ int main(int argc, char **argv) {
 
   unsigned dfsStartBBNum = 0;
   
-  raw_fd_ostream constraintsDebug(StringRef("./constraintsDebug"), OutErrorInfo, sys::fs::CD_CreateAlways);
-  raw_fd_ostream signatureFile(StringRef("./kernel_signature_full"), OutErrorInfo, sys::fs::CD_CreateAlways);
-  raw_fd_ostream signatureFileWithInfo(StringRef("./kernel_signature_with_info_full"), OutErrorInfo, sys::fs::CD_CreateAlways);
+  raw_fd_ostream constraintsDebug(StringRef("./constraintsDebug"), OutErrorInfo, sys::fs::OF_None);
+  raw_fd_ostream signatureFile(StringRef("./kernel_signature_full"), OutErrorInfo, sys::fs::OF_None);
+  raw_fd_ostream signatureFileWithInfo(StringRef("./kernel_signature_with_info_full"), OutErrorInfo, sys::fs::OF_None);
   outs() << "start output\n";
   outs() << "common syscall number: " << GlobalCtx.AllSignatures.size() << "\n";
 

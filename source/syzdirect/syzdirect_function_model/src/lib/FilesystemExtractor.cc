@@ -22,6 +22,7 @@
 #include "llvm/IR/IRBuilder.h"
 
 #include "FilesystemExtractor.h"
+#include "OpaquePtrCompat.h"
 #include "Config.h"
 #include "Common.h"
 #include "Utils.h"
@@ -123,9 +124,7 @@ void FilesystemExtractorPass::getFileOperationsFromFillSuper(Function* F, Filesy
                 {
                     continue;
                 }
-                if(!gepInst->getResultElementType()->getPointerElementType()->isStructTy())
-                    continue;
-                if(gepInst->getResultElementType()->getPointerElementType()->getStructName() == "struct.file_operations")
+                if(syzdirect::gepFieldMatchesStructPtr(gepInst, "struct.file_operations"))
                 {
                     for(User* user:gepInst->users())
                     {
@@ -190,9 +189,7 @@ Function* FilesystemExtractorPass::findGetTreeFromInitFsCtx(Function* initFsCtx)
                 {
                     continue;
                 }
-                if(!gepInst->getResultElementType()->getPointerElementType()->isStructTy())
-                    continue;
-                if(gepInst->getResultElementType()->getPointerElementType()->getStructName() == "struct.fs_context_operations")
+                if(syzdirect::gepFieldMatchesStructPtr(gepInst, "struct.fs_context_operations"))
                 {
                     for(User* user:gepInst->users())
                     {
@@ -298,9 +295,7 @@ void FilesystemExtractorPass::getFileOperationsFromEntry(Function* F, Filesystem
                 {
                     continue;
                 }
-                if(!gepInst->getResultElementType()->getPointerElementType()->isStructTy())
-                    continue;
-                if(gepInst->getResultElementType()->getPointerElementType()->getStructName() == "struct.file_operations")
+                if(syzdirect::gepFieldMatchesStructPtr(gepInst, "struct.file_operations"))
                 {
                     for(User* user:gepInst->users())
                     {
@@ -480,7 +475,7 @@ vector<GlobalVariable*> getOperStruct(Module* M, const char* StrucName)
             if (!globalVar->isConstant() || !globalVar->hasInitializer()) {
                 continue;
             }
-            if(globalVar->getName().endswith(StrucName))
+            if(globalVar->getName().ends_with(StrucName))
             {
                 res.push_back(globalVar);
             }

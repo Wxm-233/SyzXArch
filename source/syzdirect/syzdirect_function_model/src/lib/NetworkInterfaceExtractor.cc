@@ -22,6 +22,7 @@
 #include "llvm/IR/IRBuilder.h"
 
 #include "NetworkInterfaceExtractor.h"
+#include "OpaquePtrCompat.h"
 #include "Config.h"
 #include "Common.h"
 
@@ -466,9 +467,7 @@ void NetworkInterfaceExtractorPass::getProtoOpsFromCreateFunction(Function* F, C
                 {
                     continue;
                 }
-                if(!gepInst->getResultElementType()->getPointerElementType()->isStructTy())
-                    continue;
-                if(gepInst->getResultElementType()->getPointerElementType()->getStructName() == "struct.proto_ops")
+                if(syzdirect::gepFieldMatchesStructPtr(gepInst, "struct.proto_ops"))
                 {
                     for(User* user:gepInst->users())
                     {
@@ -524,10 +523,9 @@ Function* NetworkInterfaceExtractorPass::getSendmsgHandler(Value* cfgOp)
             {
                 if(callInst->isIndirectCall())
                     continue;
-                if(callInst->getCalledFunction()->getName().startswith("llvm.memcpy"))
+                if(callInst->getCalledFunction()->getName().starts_with("llvm.memcpy"))
                 {
-                    BitCastOperator* bitcastOperator = dyn_cast<BitCastOperator>(callInst->getArgOperand(1));
-                    if(GlobalVariable* globalVar = dyn_cast<GlobalVariable>(bitcastOperator->getOperand(0)))
+                    if(GlobalVariable* globalVar = syzdirect::stripToGlobalVar(callInst->getArgOperand(1)))
                     {
                         ConstantStruct* constantStruct = dyn_cast<ConstantStruct>(globalVar->getInitializer());
                         Value* val = constantStruct->getOperand(Ctx->StructFieldIdx["netlink_kernel_cfg"]["input"]);
@@ -1154,8 +1152,8 @@ set<Value*>* NetworkInterfaceExtractorPass::GetAliasOfStructType(Value* value, s
     DFA->getAliasPointers(Inst, *aliasSet, Ctx->FuncPAResults[Inst->getFunction()]);
     set<Value*>* resSet = new set<Value*>();
     for (auto A : *aliasSet) {
-        if (auto aliasPtr = dyn_cast<PointerType>(A->getType())) {
-            auto ElemType = aliasPtr->getElementType();
+        if (A->getType()->isPointerTy()) {
+            auto ElemType = syzdirect::inferPointeeType(A);
             if (ElemType) {
                 if (auto aliasStruct = dyn_cast<StructType>(ElemType)) {
                     outs() << "Alias: " << *A << " " << aliasStruct->getName() << "\n";

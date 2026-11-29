@@ -22,6 +22,7 @@
 #include "llvm/IR/IRBuilder.h"
 
 #include "DeviceExtractor.h"
+#include "OpaquePtrCompat.h"
 #include "Config.h"
 #include "Common.h"
 
@@ -512,8 +513,8 @@ set<Value*>* DeviceExtractorPass::GetAliasOfStructType(Value* value, string stru
     DFA->getAliasPointers(Inst, *aliasSet, Ctx->FuncPAResults[Inst->getFunction()]);
     set<Value*>* resSet = new set<Value*>();
     for (auto A : *aliasSet) {
-        if (auto aliasPtr = dyn_cast<PointerType>(A->getType())) {
-            auto ElemType = aliasPtr->getElementType();
+        if (A->getType()->isPointerTy()) {
+            auto ElemType = syzdirect::inferPointeeType(A);
             if (ElemType) {
                 if (auto aliasStruct = dyn_cast<StructType>(ElemType)) {
                     outs() << "Alias: " << *A << " " << aliasStruct->getName() << "\n";
