@@ -20,11 +20,13 @@ fi
 
 echo "[*] Overlaying SyzDirect / SyzXArch drop-in modules ..."
 mkdir -p "${TARGET_DIR}/pkg/direct"
+mkdir -p "${TARGET_DIR}/pkg/xarch"
 mkdir -p "${TARGET_DIR}/tools/syz-features"
 mkdir -p "${TARGET_DIR}/tools/syz-direct-trmap"
 
 cp -v "${PORT_DIR}/pkg/direct/direct.go" "${TARGET_DIR}/pkg/direct/direct.go"
 cp -v "${PORT_DIR}/pkg/direct/direct_test.go" "${TARGET_DIR}/pkg/direct/direct_test.go"
+cp -v "${PORT_DIR}/pkg/xarch/"*.go "${TARGET_DIR}/pkg/xarch/"
 cp -v "${PORT_DIR}/prog/direct_gen.go" "${TARGET_DIR}/prog/direct_gen.go"
 cp -v "${PORT_DIR}/executor/kcov_direct.h" "${TARGET_DIR}/executor/kcov_direct.h"
 cp -v "${PORT_DIR}/tools/syz-features/main.go" "${TARGET_DIR}/tools/syz-features/main.go"

@@ -16,8 +16,21 @@ import json
 import os
 
 
+def infer_kernel_obj(kernel: str) -> str:
+    """Locate kernel build directory containing vmlinux (handles arch/*/boot/Image)."""
+    cur = os.path.dirname(os.path.abspath(kernel))
+    for _ in range(5):
+        if os.path.isfile(os.path.join(cur, "vmlinux")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return os.path.dirname(kernel)
+
+
 def make_config(arch: str, syzkaller: str, workdir: str, kernel: str, image: str, sshkey: str,
-                http_port: int, vm_count: int, cpu: int, mem: int) -> dict:
+                http_port: int, vm_count: int, cpu: int, mem: int, kernel_obj: str = "") -> dict:
     common_cmdline = "root=/dev/vda net.ifnames=0 nokaslr panic_on_warn=1"
     if arch == "amd64":
         vm_cfg = {
@@ -64,8 +77,9 @@ def make_config(arch: str, syzkaller: str, workdir: str, kernel: str, image: str
     return {
         "target": f"linux/{arch}",
         "http": f"127.0.0.1:{http_port}",
+        "rpc": "127.0.0.1:0",
         "workdir": workdir,
-        "kernel_obj": os.path.dirname(kernel),
+        "kernel_obj": kernel_obj or infer_kernel_obj(kernel),
         "image": image,
         "sshkey": sshkey,
         "syzkaller": syzkaller,
@@ -87,6 +101,7 @@ def main() -> int:
     ap.add_argument("--syzkaller", required=True)
     ap.add_argument("--workdir", required=True)
     ap.add_argument("--kernel", required=True)
+    ap.add_argument("--kernel-obj", default="", help="Kernel build root containing vmlinux (auto-detected if omitted)")
     ap.add_argument("--image", required=True)
     ap.add_argument("--sshkey", required=True)
     ap.add_argument("--http-port", type=int, default=56741)
@@ -99,6 +114,7 @@ def main() -> int:
     cfg = make_config(
         args.arch, args.syzkaller, args.workdir, args.kernel,
         args.image, args.sshkey, args.http_port, args.vm_count, args.cpu, args.mem,
+        kernel_obj=args.kernel_obj,
     )
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:

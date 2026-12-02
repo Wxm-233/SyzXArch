@@ -306,37 +306,36 @@ func (fuzzer *Fuzzer) recordDirectFeedback(p *prog.Prog, info *flatrpc.ProgInfo)
 def patch_syz_manager(root: str) -> None:
     mgr_go = os.path.join(root, "syz-manager", "manager.go")
     src = read_text(mgr_go)
-    if MARKER in src:
-        print(f"[=] {mgr_go} already hooked.")
-        return
+    changed = False
 
-    src = replace_once(
-        src,
-        '"github.com/google/syzkaller/pkg/corpus"',
-        f'"github.com/google/syzkaller/pkg/corpus"\n\t"github.com/google/syzkaller/pkg/direct" // {MARKER}',
-        "manager.go import direct",
-    )
-    src = replace_once(
-        src,
-        '\tflagTests  = flag.String("tests", "", "prefix to match test file names (for -mode run-tests)")',
-        (
-            '\tflagTests    = flag.String("tests", "", "prefix to match test file names (for -mode run-tests)")\n'
-            '\tflagCallFile = flag.String("callfile", "", "SyzDirect target/related syscall JSON file")\n'
-            '\tflagHitIndex = flag.Uint("hitindex", 0, "SyzDirect target kcov_mark_block index")'
-        ),
-        "manager.go CLI flags",
-    )
-    src = replace_once(
-        src,
-        "\t\t\tModeKFuzzTest: mgr.cfg.Experimental.EnableKFuzzTest,\n\t\t}, rnd, mgr.target)",
-        (
-            "\t\t\tModeKFuzzTest: mgr.cfg.Experimental.EnableKFuzzTest,\n"
-            "\t\t\tDirect:        mgr.initDirectController(enabledSyscalls),\n"
-            "\t\t}, rnd, mgr.target)"
-        ),
-        "manager.go pass Direct controller to NewFuzzer",
-    )
-    helper = """
+    if MARKER not in src:
+        src = replace_once(
+            src,
+            '"github.com/google/syzkaller/pkg/corpus"',
+            f'"github.com/google/syzkaller/pkg/corpus"\n\t"github.com/google/syzkaller/pkg/direct" // {MARKER}',
+            "manager.go import direct",
+        )
+        src = replace_once(
+            src,
+            '\tflagTests  = flag.String("tests", "", "prefix to match test file names (for -mode run-tests)")',
+            (
+                '\tflagTests    = flag.String("tests", "", "prefix to match test file names (for -mode run-tests)")\n'
+                '\tflagCallFile = flag.String("callfile", "", "SyzDirect target/related syscall JSON file")\n'
+                '\tflagHitIndex = flag.Uint("hitindex", 0, "SyzDirect target kcov_mark_block index")'
+            ),
+            "manager.go CLI flags",
+        )
+        src = replace_once(
+            src,
+            "\t\t\tModeKFuzzTest: mgr.cfg.Experimental.EnableKFuzzTest,\n\t\t}, rnd, mgr.target)",
+            (
+                "\t\t\tModeKFuzzTest: mgr.cfg.Experimental.EnableKFuzzTest,\n"
+                "\t\t\tDirect:        mgr.initDirectController(enabledSyscalls),\n"
+                "\t\t}, rnd, mgr.target)"
+            ),
+            "manager.go pass Direct controller to NewFuzzer",
+        )
+        helper = """
 func (mgr *Manager) initDirectController(enabled map[*prog.Syscall]bool) *direct.Controller {
 	if *flagCallFile == "" {
 		return nil
@@ -360,9 +359,63 @@ func (mgr *Manager) initDirectController(enabled map[*prog.Syscall]bool) *direct
 	return ctrl
 }
 """
-    src = src + helper
-    write_text(mgr_go, src)
-    print(f"[+] Hooked {mgr_go}")
+        src = src + helper
+        changed = True
+
+    xarch_marker = "SYZXARCH_MULTIARCH_HOOK_V1"
+    if xarch_marker not in src:
+        src = replace_once(
+            src,
+            '"github.com/google/syzkaller/pkg/direct"',
+            f'"github.com/google/syzkaller/pkg/direct"\n\t"github.com/google/syzkaller/pkg/xarch" // {xarch_marker}',
+            "manager.go import xarch",
+        )
+        src = replace_once(
+            src,
+            '\tflagHitIndex = flag.Uint("hitindex", 0, "SyzDirect target kcov_mark_block index")',
+            (
+                '\tflagHitIndex     = flag.Uint("hitindex", 0, "SyzDirect target kcov_mark_block index")\n'
+                '\tflagXArchConfigs = flag.String("xarch-configs", "", "comma-separated extra arch manager configs for single-manager multi-arch sync mode")\n'
+                '\tflagXArchWorkers = flag.Int("xarch-workers", 4, "number of concurrent synchronous multi-arch fuzz workers")\n'
+                '\tflagXArchReruns  = flag.Int("xarch-reruns", 2, "stability confirmation reruns for Tier 2/3 cross-arch diffs")'
+            ),
+            "manager.go xarch CLI flags",
+        )
+        src = replace_once(
+            src,
+            "\tRunManager(mode, cfg)\n}",
+            (
+                "\tif *flagXArchConfigs != \"\" {\n"
+                "\t\tvar extras []string\n"
+                "\t\tfor _, p := range strings.Split(*flagXArchConfigs, \",\") {\n"
+                "\t\t\tif p = strings.TrimSpace(p); p != \"\" {\n"
+                "\t\t\t\textras = append(extras, p)\n"
+                "\t\t\t}\n"
+                "\t\t}\n"
+                "\t\tosutil.HandleInterrupts(vm.Shutdown)\n"
+                "\t\terr := xarch.RunMultiArchManager(vm.ShutdownCtx(), cfg, extras, xarch.CoordinatorConfig{\n"
+                "\t\t\tWorkdir:         cfg.Workdir,\n"
+                "\t\t\tCallFile:        *flagCallFile,\n"
+                "\t\t\tHitIndex:        uint32(*flagHitIndex),\n"
+                "\t\t\tWorkers:         *flagXArchWorkers,\n"
+                "\t\t\tStabilityReruns: *flagXArchReruns,\n"
+                "\t\t}, *flagDebug)\n"
+                "\t\tif err != nil {\n"
+                "\t\t\tlog.Fatalf(\"xarch multi-arch manager failed: %v\", err)\n"
+                "\t\t}\n"
+                "\t\treturn\n"
+                "\t}\n"
+                "\tRunManager(mode, cfg)\n}"
+            ),
+            "manager.go xarch dispatch",
+        )
+        changed = True
+
+    if changed:
+        write_text(mgr_go, src)
+        print(f"[+] Hooked {mgr_go}")
+    else:
+        print(f"[=] {mgr_go} already hooked.")
 
 
 def main() -> int:
