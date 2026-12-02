@@ -4,6 +4,7 @@ Modern upstream Syzkaller (2024–2026+) moved all fuzzing orchestration out of 
 
 All SyzDirect / SyzXArch directed logic is isolated inside our drop-in files (zero sprawling edits):
 - `pkg/direct/direct.go`: Directed `Controller`, `CallPairSelector`, distance-weighted priorities, hit logging, cross-arch syscall name intersection, and `ObsEvent` schema.
+- `pkg/xarch/`: Single-`syz-manager`, multi-architecture synchronous execution engine (`Coordinator`, `RealArchPool`, 3-tier differential oracle). See [XARCH_ENGINE.md](XARCH_ENGINE.md) for architecture and CLI usage.
 - `executor/kcov_direct.h`: Exact shared-memory KCOV header layout matching `patches/kcov-mainline.patch` (`dist_area[300]` + `obs_events[64]` + 8-byte aligned PC area).
 - `tools/syz-features/main.go` & `tools/syz-direct-trmap/main.go`: Static-analysis bridge tools (`syz-features`, `syz-direct-trmap`).
 
