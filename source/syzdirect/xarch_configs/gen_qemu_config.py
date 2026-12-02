@@ -89,9 +89,6 @@ def make_config(arch: str, syzkaller: str, workdir: str, kernel: str, image: str
         "cover": True,
         "sandbox": "none",
         "vm": vm_cfg,
-        "experimental": {
-            "slowdown": slowdown,
-        },
     }
 
 

@@ -36,6 +36,8 @@ type RealArchPool struct {
 
 	vmPool    *vm.Pool
 	poolDisp  *dispatcher.Pool[*vm.Instance]
+	cancel    context.CancelFunc
+	dispDone  chan struct{}
 	backend   execbackend.Server
 	reporter  *report.Reporter
 	execQueue *queue.PlainQueue
@@ -50,6 +52,21 @@ type RealArchPool struct {
 
 // NewRealArchPool initializes one architecture pool (e.g. linux/amd64, linux/arm64, linux/riscv64).
 func NewRealArchPool(cfg *mgrconfig.Config, hitIndex uint32, debug bool) (*RealArchPool, error) {
+	// On ARM64 kernels built with 16K/64K pages, MakePosixMmap(contain=true)
+	// emits a left guard page at DataOffset-4096 which is unaligned and fails
+	// with EINVAL during machine check. os_init() already installs runtime
+	// page-sized guard pages, so keep only the aligned main data mmap call.
+	if cfg.TargetArch == "arm64" && cfg.Target != nil && cfg.Target.MakeDataMmap != nil {
+		origMake := cfg.Target.MakeDataMmap
+		cfg.Target.MakeDataMmap = func() []*prog.Call {
+			calls := origMake()
+			if len(calls) == 3 {
+				return []*prog.Call{calls[1]}
+			}
+			return calls
+		}
+	}
+
 	osutil.MkdirAll(cfg.Workdir)
 	vmPool, err := vm.Create(cfg, debug)
 	if err != nil {
@@ -104,16 +121,28 @@ func NewRealArchPool(cfg *mgrconfig.Config, hitIndex uint32, debug bool) (*RealA
 
 // Start boots the RPC server and VM dispatcher loop for this architecture pool.
 func (p *RealArchPool) Start(ctx context.Context) {
+	runCtx, cancel := context.WithCancel(ctx)
+	p.cancel = cancel
+	p.dispDone = make(chan struct{})
 	go func() {
-		if err := p.backend.Serve(ctx); err != nil && ctx.Err() == nil {
+		if err := p.backend.Serve(runCtx); err != nil && runCtx.Err() == nil {
 			log.Errorf("[xarch:%s] rpcserver stopped: %v", p.name, err)
 		}
 	}()
-	go p.poolDisp.Loop(ctx)
+	go func() {
+		defer close(p.dispDone)
+		p.poolDisp.Loop(runCtx)
+	}()
 }
 
 // Close shuts down the backend and VM pool cleanly.
 func (p *RealArchPool) Close() {
+	if p.cancel != nil {
+		p.cancel()
+	}
+	if p.dispDone != nil {
+		<-p.dispDone
+	}
 	if p.backend != nil {
 		_ = p.backend.Close()
 	}

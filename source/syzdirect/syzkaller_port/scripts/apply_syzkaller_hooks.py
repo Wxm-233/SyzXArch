@@ -120,6 +120,106 @@ def patch_executor_linux_h(root: str) -> None:
     print(f"[+] Hooked {path}")
 
 
+def patch_executor_runtime_pagesize(root: str) -> None:
+    """Allow syz-executor to run cleanly on 16KB / 64KB page kernels (e.g. ARM64 64K pages)."""
+    ps_marker = "SYZXARCH_RUNTIME_PAGESIZE_V1"
+
+    linux_h = os.path.join(root, "executor", "executor_linux.h")
+    src = read_text(linux_h)
+    if ps_marker not in src:
+        helper = (
+            f"// {ps_marker}: use runtime kernel page size for mmap guard pages on 16K/64K kernels.\n"
+            "static size_t syz_host_page_size()\n"
+            "{\n"
+            "\tstatic size_t ps = 0;\n"
+            "\tif (!ps) {\n"
+            "\t\tlong v = sysconf(_SC_PAGESIZE);\n"
+            "\t\tps = (v > (long)SYZ_PAGE_SIZE) ? (size_t)v : (size_t)SYZ_PAGE_SIZE;\n"
+            "\t}\n"
+            "\treturn ps;\n"
+            "}\n\n"
+            "static void os_init("
+        )
+        src = replace_once(src, "static void os_init(", helper, "executor_linux.h syz_host_page_size")
+        src = replace_once(
+            src,
+            "\tvoid* got = mmap(data - SYZ_PAGE_SIZE, SYZ_PAGE_SIZE, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED_EXCLUSIVE, -1, 0);\n"
+            "\tif (data - SYZ_PAGE_SIZE != got)\n"
+            "\t\tfailmsg(\"mmap of left data PROT_NONE page failed\", \"want %p, got %p\", data - SYZ_PAGE_SIZE, got);",
+            "\tsize_t guard = syz_host_page_size();\n"
+            "\tvoid* got = mmap(data - guard, guard, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED_EXCLUSIVE, -1, 0);\n"
+            "\tif (data - guard != got)\n"
+            "\t\tfailmsg(\"mmap of left data PROT_NONE page failed\", \"want %p, got %p\", data - guard, got);",
+            "executor_linux.h left guard page",
+        )
+        src = replace_once(
+            src,
+            "\tgot = mmap(data + data_size, SYZ_PAGE_SIZE, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED_EXCLUSIVE, -1, 0);",
+            "\tgot = mmap(data + data_size, guard, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED_EXCLUSIVE, -1, 0);",
+            "executor_linux.h right guard page",
+        )
+        src = replace_once(
+            src,
+            "\t// Allocate kcov buffer plus two guard pages surrounding it.\n"
+            "\tcov->mmap_alloc_size = cov->data_size + 2 * SYZ_PAGE_SIZE;\n"
+            "\tcov->mmap_alloc_ptr = (char*)mmap(NULL, cov->mmap_alloc_size,\n"
+            "\t\t\t\t\t  PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);\n"
+            "\tif (cov->mmap_alloc_ptr == MAP_FAILED)\n"
+            "\t\texitf(\"failed to preallocate kcov buffer\");\n"
+            "\t// Now map the kcov buffer to the file, overwriting the existing mapping above.\n"
+            "\tvoid* data_buf = mmap(cov->mmap_alloc_ptr + SYZ_PAGE_SIZE, cov->data_size,\n"
+            "\t\t\t      PROT_READ, MAP_SHARED | MAP_FIXED, cov->fd, 0);\n"
+            "\tif (data_buf == MAP_FAILED)\n"
+            "\t\texitf(\"cover mmap failed\");\n"
+            "\tif (!flag_read_only_coverage) {\n"
+            "\t\t// Only the first page needs to be writable to reset the coverage count in cover_reset().\n"
+            "\t\tif (pkeys_enabled && pkey_mprotect(data_buf, SYZ_PAGE_SIZE, PROT_READ | PROT_WRITE, RESERVED_PKEY))\n"
+            "\t\t\texitf(\"failed to pkey_mprotect kcov buffer\");\n"
+            "\t\tif (!pkeys_enabled && mprotect(data_buf, SYZ_PAGE_SIZE, PROT_READ | PROT_WRITE))\n"
+            "\t\t\texitf(\"failed to mprotect kcov buffer\");\n"
+            "\t}",
+            "\t// Allocate kcov buffer plus two guard pages surrounding it.\n"
+            "\tsize_t guard = syz_host_page_size();\n"
+            "\tcov->mmap_alloc_size = cov->data_size + 2 * guard;\n"
+            "\tcov->mmap_alloc_ptr = (char*)mmap(NULL, cov->mmap_alloc_size,\n"
+            "\t\t\t\t\t  PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);\n"
+            "\tif (cov->mmap_alloc_ptr == MAP_FAILED)\n"
+            "\t\texitf(\"failed to preallocate kcov buffer\");\n"
+            "\t// Now map the kcov buffer to the file, overwriting the existing mapping above.\n"
+            "\tvoid* data_buf = mmap(cov->mmap_alloc_ptr + guard, cov->data_size,\n"
+            "\t\t\t      PROT_READ, MAP_SHARED | MAP_FIXED, cov->fd, 0);\n"
+            "\tif (data_buf == MAP_FAILED)\n"
+            "\t\texitf(\"cover mmap failed\");\n"
+            "\tif (!flag_read_only_coverage) {\n"
+            "\t\t// Only the first page needs to be writable to reset the coverage count in cover_reset().\n"
+            "\t\tif (pkeys_enabled && pkey_mprotect(data_buf, guard, PROT_READ | PROT_WRITE, RESERVED_PKEY))\n"
+            "\t\t\texitf(\"failed to pkey_mprotect kcov buffer\");\n"
+            "\t\tif (!pkeys_enabled && mprotect(data_buf, guard, PROT_READ | PROT_WRITE))\n"
+            "\t\t\texitf(\"failed to mprotect kcov buffer\");\n"
+            "\t}",
+            "executor_linux.h cover_mmap runtime page size",
+        )
+        write_text(linux_h, src)
+        print(f"[+] Patched {linux_h} for runtime 16K/64K page sizes")
+
+    exec_cc = os.path.join(root, "executor", "executor.cc")
+    esrc = read_text(exec_cc)
+    if ps_marker not in esrc:
+        esrc = replace_once(
+            esrc,
+            "\treturn input_base_address() + kMaxInput + SYZ_PAGE_SIZE;",
+            f"\t// {ps_marker}\n"
+            "#if GOOS_linux\n"
+            "\treturn input_base_address() + kMaxInput + syz_host_page_size();\n"
+            "#else\n"
+            "\treturn input_base_address() + kMaxInput + SYZ_PAGE_SIZE;\n"
+            "#endif",
+            "executor.cc output_base_address runtime page size",
+        )
+        write_text(exec_cc, esrc)
+        print(f"[+] Patched {exec_cc} for runtime 16K/64K page sizes")
+
+
 def patch_executor_cc(root: str) -> None:
     path = os.path.join(root, "executor", "executor.cc")
     src = read_text(path)
@@ -425,6 +525,7 @@ def main() -> int:
     root = os.path.abspath(sys.argv[1])
     patch_flatrpc_fbs(root)
     patch_executor_linux_h(root)
+    patch_executor_runtime_pagesize(root)
     patch_executor_cc(root)
     patch_fuzzer_pkg(root)
     patch_syz_manager(root)

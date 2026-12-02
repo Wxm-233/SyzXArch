@@ -52,9 +52,9 @@ SyzXArch runs **one single `syz-manager` process** that simultaneously manages h
 ```bash
 # Inside source/syzdirect/syzkaller_upstream (after setup_upstream_syzkaller.sh)
 make manager
-make executor TARGETOS=linux TARGETARCH=amd64
-make executor TARGETOS=linux TARGETARCH=arm64
-make executor TARGETOS=linux TARGETARCH=riscv64
+make executor execprog TARGETOS=linux TARGETARCH=amd64
+make executor execprog TARGETOS=linux TARGETARCH=arm64
+make executor execprog TARGETOS=linux TARGETARCH=riscv64
 ```
 
 2. Generate isomorphic QEMU configs (each gets an ephemeral `127.0.0.1:0` RPC address and separate workdir):
