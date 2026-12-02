@@ -1,0 +1,492 @@
+package xarch
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/google/syzkaller/pkg/direct"
+	"github.com/google/syzkaller/pkg/hash"
+	"github.com/google/syzkaller/pkg/log"
+	"github.com/google/syzkaller/prog"
+)
+
+// CoordinatorConfig tunes the cross-architecture synchronous fuzzing engine.
+type CoordinatorConfig struct {
+	Workdir         string
+	CallFile        string // optional SyzDirect inp_<xidx>.json
+	HitIndex        uint32 // target kcov_mark_block index
+	Workers         int    // concurrent synchronous multi-arch fuzz loops
+	StabilityReruns int    // reruns to confirm Tier 2/3 stability (default 2)
+	MaxCorpus       int    // cap on in-memory corpus entries
+	Logf            func(level int, msg string, args ...any)
+}
+
+type corpusEntry struct {
+	prog     *prog.Prog
+	minDist  uint32 // worst (max) distance across architectures to pull lagging archs closer
+	weight   int
+	isTarget bool // true if all architectures hit hitIndex
+}
+
+// Coordinator orchestrates synchronous multi-architecture execution across N
+// heterogeneous ArchExecutors from inside a single syz-manager process.
+type Coordinator struct {
+	cfg     CoordinatorConfig
+	archs   []ArchExecutor
+	primary ArchExecutor // reference prog.Target used for generation/mutation
+	ct      *prog.ChoiceTable
+	direct  *direct.Controller
+	stats   Stats
+
+	mu            sync.RWMutex
+	corpus        []*corpusEntry
+	corpusHashes  map[hash.Sig]bool
+	targetCorpus  []*corpusEntry // Phase B seeds: hit target on ALL architectures
+	boostQueue    []*corpusEntry // Tier 2/3 high-priority seeds for semantic-mismatch escalation
+	bestDistArch  map[string]uint32
+	reportedSigs  map[string]bool
+	noMutateCalls map[int]bool
+}
+
+// NewCoordinator aligns syscalls across all architectures by name, builds the
+// unified ChoiceTable & optional SyzDirect Controller, and prepares the 2-phase engine.
+func NewCoordinator(cfg CoordinatorConfig, archs []ArchExecutor) (*Coordinator, error) {
+	if len(archs) < 2 {
+		return nil, fmt.Errorf("xarch: need at least 2 architectures, got %d", len(archs))
+	}
+	if cfg.Workers <= 0 {
+		cfg.Workers = 4
+	}
+	if cfg.StabilityReruns <= 0 {
+		cfg.StabilityReruns = 2
+	}
+	if cfg.MaxCorpus <= 0 {
+		cfg.MaxCorpus = 4096
+	}
+	if cfg.Logf == nil {
+		cfg.Logf = log.Logf
+	}
+
+	// 1. Intersect enabled syscalls across all architectures BY SYSCALL NAME
+	// (numeric syscall IDs differ across amd64, arm64, and riscv64).
+	nameSets := make([]map[string]bool, len(archs))
+	for i, a := range archs {
+		nameSets[i] = a.EnabledCallNames()
+	}
+	commonNames := direct.IntersectSyscallsByName(nameSets)
+
+	primary := archs[0]
+	primaryTarget := primary.Target()
+	enabledPrimary := make(map[*prog.Syscall]bool, len(commonNames))
+	for name := range commonNames {
+		if sc := primaryTarget.SyscallMap[name]; sc != nil {
+			enabledPrimary[sc] = true
+		}
+	}
+	if len(enabledPrimary) == 0 {
+		return nil, fmt.Errorf("xarch: zero common enabled syscalls across architectures")
+	}
+
+	// Filter transitive resource dependencies on the primary target.
+	enabledPrimary, _ = primaryTarget.TransitivelyEnabledCalls(enabledPrimary)
+	ct := primaryTarget.BuildChoiceTable(nil, enabledPrimary)
+
+	var dirCtrl *direct.Controller
+	if cfg.CallFile != "" {
+		var err error
+		dirCtrl, err = direct.NewController(primaryTarget, cfg.CallFile, enabledPrimary, cfg.HitIndex)
+		if err != nil {
+			return nil, fmt.Errorf("xarch: init direct controller: %w", err)
+		}
+	}
+
+	bestDist := make(map[string]uint32, len(archs))
+	for _, a := range archs {
+		bestDist[a.Name()] = direct.InvalidDist
+	}
+
+	c := &Coordinator{
+		cfg:           cfg,
+		archs:         archs,
+		primary:       primary,
+		ct:            ct,
+		direct:        dirCtrl,
+		corpusHashes:  make(map[hash.Sig]bool),
+		bestDistArch:  bestDist,
+		reportedSigs:  make(map[string]bool),
+		noMutateCalls: make(map[int]bool),
+	}
+	cfg.Logf(0, "xarch coordinator ready: archs=%d common_syscalls=%d directed=%v hitindex=%d",
+		len(archs), len(enabledPrimary), dirCtrl != nil, cfg.HitIndex)
+	return c, nil
+}
+
+// Run launches the synchronous multi-arch fuzzing workers until ctx is canceled.
+func (c *Coordinator) Run(ctx context.Context) {
+	go c.statsLoop(ctx)
+
+	var wg sync.WaitGroup
+	for w := 0; w < c.cfg.Workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			rnd := rand.New(rand.NewSource(time.Now().UnixNano() + int64(workerID)*1_000_003))
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+					c.fuzzOne(ctx, rnd)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+}
+
+// ExecuteAll broadcasts the exact same serialized program to every architecture
+// concurrently and waits for all results.
+func (c *Coordinator) ExecuteAll(ctx context.Context, progBytes []byte) []*ArchResult {
+	results := make([]*ArchResult, len(c.archs))
+	var wg sync.WaitGroup
+	wg.Add(len(c.archs))
+	for i, arch := range c.archs {
+		i, arch := i, arch
+		go func() {
+			defer wg.Done()
+			results[i] = arch.Execute(ctx, progBytes)
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+// EvaluateProgram executes one program synchronously across all architectures,
+// runs stability confirmation on Tier 2/3 divergences, updates two-phase queues,
+// and returns the final verdict and report.
+func (c *Coordinator) EvaluateProgram(ctx context.Context, p *prog.Prog, fromTargetPhase bool) (VerdictTier, *DiffReport) {
+	progBytes := p.Serialize()
+	results := c.ExecuteAll(ctx, progBytes)
+	c.stats.TotalExecs.Add(1)
+
+	// Abort if any architecture failed deserialization (arch-incompatible construct).
+	for _, r := range results {
+		if r == nil || r.DeserFailed {
+			c.stats.DeserSkips.Add(1)
+			return VerdictNone, nil
+		}
+	}
+
+	// Update per-arch distance and SyzDirect controller feedback.
+	combinedDist, allHit := c.recordExecutionMetrics(p, results)
+
+	// Phase B rule (design doc): if a mutant derived from a Target Corpus seed
+	// stops reaching the target boundary on any architecture, discard it.
+	if fromTargetPhase && !allHit {
+		c.stats.TargetLossDrops.Add(1)
+		return VerdictNone, nil
+	}
+
+	// Run 3-tier differential oracle.
+	tier, rep := Evaluate(progBytes, results, c.cfg.HitIndex)
+
+	// Confirm Tier 2 (ObsMismatch) and Tier 3 (SoftBoost) via reruns to filter flakiness.
+	if tier == VerdictObsMismatch || tier == VerdictSoftBoost {
+		stable := true
+		for run := 0; run < c.cfg.StabilityReruns; run++ {
+			if ctx.Err() != nil {
+				return VerdictNone, nil
+			}
+			reRes := c.ExecuteAll(ctx, progBytes)
+			reTier, _ := Evaluate(progBytes, reRes, c.cfg.HitIndex)
+			if reTier != tier {
+				stable = false
+				break
+			}
+		}
+		if !stable {
+			c.stats.FlakyFiltered.Add(1)
+			tier = VerdictNone
+			rep = nil
+		}
+	}
+
+	switch tier {
+	case VerdictHardCrash:
+		c.stats.Tier1HardCrashes.Add(1)
+		c.persistReportOnce(tier, rep)
+	case VerdictObsMismatch:
+		c.stats.Tier2ObsMismatch.Add(1)
+		c.persistReportOnce(tier, rep)
+		c.addBoostSeed(p, combinedDist, allHit)
+	case VerdictSoftBoost:
+		c.stats.Tier3SoftBoosts.Add(1)
+		c.addBoostSeed(p, combinedDist, allHit)
+	}
+
+	// Add interesting / distance-improving / all-arch-hitting seeds to corpus.
+	c.maybeAddToCorpus(p, combinedDist, allHit)
+	return tier, rep
+}
+
+func (c *Coordinator) fuzzOne(ctx context.Context, rnd *rand.Rand) {
+	p, fromTargetPhase := c.nextProgram(rnd)
+	if p == nil {
+		return
+	}
+	c.EvaluateProgram(ctx, p, fromTargetPhase)
+}
+
+func (c *Coordinator) nextProgram(rnd *rand.Rand) (*prog.Prog, bool) {
+	target := c.primary.Target()
+
+	// 1. Prioritize Tier 2/3 boosted seeds (40% when non-empty) to escalate semantic mismatches.
+	if boosted := c.popOrSampleBoost(rnd); boosted != nil && rnd.Intn(100) < 40 {
+		m := boosted.prog.Clone()
+		m.Mutate(rnd, prog.RecommendedCalls, c.ct, c.noMutateCalls, c.corpusProgs())
+		return m, boosted.isTarget
+	}
+
+	// 2. Phase B: once we have seeds hitting the target on ALL archs, spend 50% effort mutating them.
+	if tSeed := c.sampleTargetSeed(rnd); tSeed != nil && rnd.Intn(100) < 50 {
+		m := tSeed.prog.Clone()
+		m.Mutate(rnd, prog.RecommendedCalls, c.ct, c.noMutateCalls, c.corpusProgs())
+		return m, true
+	}
+
+	// 3. Phase A: mutate existing corpus weighted by distance, or generate new directed seed.
+	if base := c.sampleCorpusSeed(rnd); base != nil && rnd.Intn(100) < 80 {
+		m := base.prog.Clone()
+		m.Mutate(rnd, prog.RecommendedCalls, c.ct, c.noMutateCalls, c.corpusProgs())
+		return m, base.isTarget
+	}
+
+	if c.direct != nil {
+		tcall, rcall := c.direct.SelectCallPair(rnd)
+		return target.GenerateDirected(rnd, prog.RecommendedCalls, c.ct, tcall, rcall), false
+	}
+	return target.Generate(rnd, prog.RecommendedCalls, c.ct), false
+}
+
+func (c *Coordinator) recordExecutionMetrics(p *prog.Prog, results []*ArchResult) (uint32, bool) {
+	allHit := true
+	var worstDist uint32 = 0
+	anyValidDist := false
+	mergedHits := make(direct.ProgHitCounts)
+
+	c.mu.Lock()
+	for _, r := range results {
+		if r.TargetHits == 0 {
+			allHit = false
+		}
+		if r.MinDist != direct.InvalidDist {
+			anyValidDist = true
+			if r.MinDist > worstDist {
+				worstDist = r.MinDist
+			}
+			if r.MinDist < c.bestDistArch[r.Arch] {
+				c.bestDistArch[r.Arch] = r.MinDist
+			}
+		}
+		for xidx, cnt := range r.AllHits {
+			item := mergedHits[xidx]
+			item.Count += cnt
+			mergedHits[xidx] = item
+		}
+	}
+	c.mu.Unlock()
+
+	combinedDist := direct.InvalidDist
+	if anyValidDist {
+		combinedDist = worstDist
+	}
+	if allHit {
+		c.stats.AllArchHits.Add(1)
+	}
+	if c.direct != nil {
+		c.direct.RecordFeedback(p, direct.CallFeedback{
+			MinDist:   combinedDist,
+			HitCounts: mergedHits,
+		})
+	}
+	return combinedDist, allHit
+}
+
+func (c *Coordinator) maybeAddToCorpus(p *prog.Prog, dist uint32, allHit bool) {
+	sig := hash.Hash(p.Serialize())
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.corpusHashes[sig] {
+		return
+	}
+	// Admit if corpus is still warming up, or seed hit target on all archs, or has valid distance.
+	if len(c.corpus) >= c.cfg.MaxCorpus && !allHit {
+		return
+	}
+	if len(c.corpus) >= 64 && !allHit && dist == direct.InvalidDist {
+		return
+	}
+	entry := &corpusEntry{
+		prog:     p.Clone(),
+		minDist:  dist,
+		weight:   direct.ProgWeight(dist),
+		isTarget: allHit,
+	}
+	c.corpusHashes[sig] = true
+	c.corpus = append(c.corpus, entry)
+	if allHit {
+		c.targetCorpus = append(c.targetCorpus, entry)
+	}
+}
+
+func (c *Coordinator) addBoostSeed(p *prog.Prog, dist uint32, allHit bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.boostQueue) >= 256 {
+		c.boostQueue = c.boostQueue[1:]
+	}
+	c.boostQueue = append(c.boostQueue, &corpusEntry{
+		prog:     p.Clone(),
+		minDist:  dist,
+		weight:   direct.ProgWeight(dist) * 4,
+		isTarget: allHit,
+	})
+}
+
+func (c *Coordinator) popOrSampleBoost(rnd *rand.Rand) *corpusEntry {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.boostQueue) == 0 {
+		return nil
+	}
+	return c.boostQueue[rnd.Intn(len(c.boostQueue))]
+}
+
+func (c *Coordinator) sampleTargetSeed(rnd *rand.Rand) *corpusEntry {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.targetCorpus) == 0 {
+		return nil
+	}
+	return c.targetCorpus[rnd.Intn(len(c.targetCorpus))]
+}
+
+func (c *Coordinator) sampleCorpusSeed(rnd *rand.Rand) *corpusEntry {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.corpus) == 0 {
+		return nil
+	}
+	totalW := 0
+	for _, e := range c.corpus {
+		totalW += e.weight
+	}
+	if totalW <= 0 {
+		return c.corpus[rnd.Intn(len(c.corpus))]
+	}
+	pick := rnd.Intn(totalW)
+	for _, e := range c.corpus {
+		if e.weight > pick {
+			return e
+		}
+		pick -= e.weight
+	}
+	return c.corpus[len(c.corpus)-1]
+}
+
+func (c *Coordinator) corpusProgs() []*prog.Prog {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]*prog.Prog, len(c.corpus))
+	for i, e := range c.corpus {
+		out[i] = e.prog
+	}
+	return out
+}
+
+func (c *Coordinator) persistReportOnce(tier VerdictTier, rep *DiffReport) {
+	if rep == nil {
+		return
+	}
+	key := rep.Tier + "|" + rep.Reason
+	c.mu.Lock()
+	if c.reportedSigs[key] {
+		c.mu.Unlock()
+		return
+	}
+	c.reportedSigs[key] = true
+	c.mu.Unlock()
+
+	path, err := SaveDiffReport(c.cfg.Workdir, tier, rep)
+	if err != nil {
+		c.cfg.Logf(0, "xarch: failed to save %s report: %v", tier, err)
+		return
+	}
+	c.cfg.Logf(0, "xarch: [%s] %s -> saved %s", tier, rep.Reason, path)
+}
+
+func (c *Coordinator) statsLoop(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c.logAndDumpStats()
+		}
+	}
+}
+
+func (c *Coordinator) logAndDumpStats() {
+	c.mu.RLock()
+	dists := make(map[string]uint32, len(c.bestDistArch))
+	for k, v := range c.bestDistArch {
+		dists[k] = v
+	}
+	corpusN := len(c.corpus)
+	targetN := len(c.targetCorpus)
+	boostN := len(c.boostQueue)
+	c.mu.RUnlock()
+
+	c.cfg.Logf(0, "xarch stats: execs=%d all_hit=%d corpus=%d target=%d boost=%d tier1=%d tier2=%d tier3=%d flaky=%d dist=%v",
+		c.stats.TotalExecs.Load(),
+		c.stats.AllArchHits.Load(),
+		corpusN, targetN, boostN,
+		c.stats.Tier1HardCrashes.Load(),
+		c.stats.Tier2ObsMismatch.Load(),
+		c.stats.Tier3SoftBoosts.Load(),
+		c.stats.FlakyFiltered.Load(),
+		dists,
+	)
+
+	if c.cfg.Workdir != "" {
+		snapshot := map[string]any{
+			"total_execs":        c.stats.TotalExecs.Load(),
+			"all_arch_hits":      c.stats.AllArchHits.Load(),
+			"deser_skips":        c.stats.DeserSkips.Load(),
+			"target_loss_drops":  c.stats.TargetLossDrops.Load(),
+			"tier1_hard_crashes": c.stats.Tier1HardCrashes.Load(),
+			"tier2_obs_mismatch": c.stats.Tier2ObsMismatch.Load(),
+			"tier3_soft_boosts":  c.stats.Tier3SoftBoosts.Load(),
+			"flaky_filtered":     c.stats.FlakyFiltered.Load(),
+			"corpus_size":        corpusN,
+			"target_corpus_size": targetN,
+			"best_dist_per_arch": dists,
+		}
+		if data, err := json.MarshalIndent(snapshot, "", "  "); err == nil {
+			_ = os.WriteFile(filepath.Join(c.cfg.Workdir, "xarch_stats.json"), data, 0644)
+		}
+		if c.direct != nil {
+			if data, err := c.direct.DumpHitLogJSON(); err == nil {
+				_ = os.WriteFile(filepath.Join(c.cfg.Workdir, "hitLog.json"), data, 0644)
+			}
+		}
+	}
+}
