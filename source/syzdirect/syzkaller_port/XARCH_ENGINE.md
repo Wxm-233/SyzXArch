@@ -45,10 +45,12 @@ SyzXArch runs **one single `syz-manager` process** that simultaneously manages h
 | File | Responsibility |
 | --- | --- |
 | `pkg/xarch/types.go` | `ArchExecutor` interface, `ArchResult`, `CallOutcome` (with `RetVal`), `AttributionInfo`, `DiffReport`, `Stats` |
-| `pkg/xarch/sitespec.go` | `SiteSpec` & `ObsCheckerSpec` JSON schema and candidate-state predicate evaluator |
-| `pkg/xarch/oracle.go` | `EvaluateWithSpec` (3-layer check + automatic producer/consumer/LLM attribution), `SaveDiffReport` |
+| `pkg/xarch/sitespec.go` | `SiteSpec` & `ObsCheckerSpec` JSON schema, `ApplicabilitySpec`, `CanonicalArch`, and 4-state predicate evaluator (`satisfied`/`violated`/`missing_input`/`not_applicable`) |
+| `pkg/xarch/resourceobs.go` | `ResourceObsSnapshot` & `BuildResourceObs` bridge for plugging `static_analyzer/go_checker.py` (`EvalRowXXXXX`) directly into SyzXArch |
+| `pkg/xarch/oracle.go` | `EvaluateWithSpec` (3-layer check + 4-state checker verdicts + automatic producer/consumer/LLM attribution), `SaveDiffReport` |
 | `pkg/xarch/prober.go` | `MinimizeTargetSeed`, `ProbeSeedParams`, `GeneratePairwiseArray` (`t=2`), `deltaDebugMinimalCombo` (`ddmin`) |
-| `pkg/xarch/mutator.go` | `RunHeuristicCampaign` (`width_sign` & `missing_state` dictionaries + directional binary/step pruning) |
+| `pkg/xarch/mutator.go` | `RunHeuristicCampaign` (engine-aware `ORD`/`P1`/`XV`/`EC`/`WS`/`WT`/`B1` heuristics + directional binary/step pruning) |
+| `xarch_bridge/import_static_analyzer.py` | Converts `static_analyzer` `table.json` / `ranked_queue.json` / `manifest.json` / `b1_high_risk_queue.json` into `site_spec_*.json`, `inp_*.json`, and optional Linux KCOV probes |
 | `pkg/xarch/coordinator.go` | `Coordinator`, syscall intersection, `ExecuteAll`, 2-phase scheduler, periodic `xarch_stats.json` / `hitLog.json` dump |
 | `pkg/xarch/pool.go` | `RealArchPool` (binds `vm.Pool` + `execbackend.Server` + `queue.PlainQueue`) & `RunMultiArchManager` entry point |
 | `pkg/xarch/xarch_test.go` | Unit tests for 3-arch deserialization, sync broadcast, Tier 1/2/3 oracle, flaky filter, and Phase B drop |

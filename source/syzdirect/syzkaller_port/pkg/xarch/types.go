@@ -163,6 +163,8 @@ type DiffReport struct {
 	Tier              string                          `json:"tier"`
 	Reason            string                          `json:"reason"`
 	HitIndex          uint32                          `json:"hit_index"`
+	SiteRowNo         int                             `json:"site_row_no,omitempty"`
+	SiteEngine        string                          `json:"site_engine,omitempty"`
 	AllArchHit        bool                            `json:"all_arch_hit"`
 	Prog              string                          `json:"prog"`
 	ArchStatus        map[string]string               `json:"arch_status"`
@@ -170,7 +172,10 @@ type DiffReport struct {
 	ArchHits          map[string]uint32               `json:"arch_hits"`
 	CallErrnos        map[string][]int32              `json:"call_errnos"`
 	CallRetVals       map[string][]uint64             `json:"call_retvals,omitempty"`
+	CheckerVerdicts   map[string]string               `json:"checker_verdicts,omitempty"`
 	CheckerViolations map[string][]string             `json:"checker_violations,omitempty"`
+	MissingInputs     map[string][]string             `json:"missing_inputs,omitempty"`
+	SoftAdvisories    []string                        `json:"soft_advisories,omitempty"`
 	ObsProps          map[string][]ObsPropertySummary `json:"obs_props,omitempty"`
 	Attribution       *AttributionInfo                `json:"attribution,omitempty"`
 }

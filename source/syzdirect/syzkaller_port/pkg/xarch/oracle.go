@@ -88,8 +88,17 @@ func EvaluateWithSpec(progBytes []byte, results []*ArchResult, hitIndex uint32, 
 		ArchHits:          make(map[string]uint32, len(results)),
 		CallErrnos:        make(map[string][]int32, len(results)),
 		CallRetVals:       make(map[string][]uint64, len(results)),
+		CheckerVerdicts:   make(map[string]string),
 		CheckerViolations: make(map[string][]string),
+		MissingInputs:     make(map[string][]string),
 		ObsProps:          make(map[string][]ObsPropertySummary, len(results)),
+	}
+	if spec != nil {
+		report.SiteRowNo = spec.RowNo
+		report.SiteEngine = spec.Engine
+		if len(spec.SoftAdvisories) > 0 {
+			report.SoftAdvisories = append([]string(nil), spec.SoftAdvisories...)
+		}
 	}
 
 	allHit := true
@@ -139,18 +148,59 @@ func EvaluateWithSpec(progBytes []byte, results []*ArchResult, hitIndex uint32, 
 			report.ObsProps[r.Arch] = props
 		}
 
-		if spec != nil && len(spec.Checkers) > 0 {
+		if spec != nil && (len(spec.Checkers) > 0 || spec.CustomEval != nil) {
+			archVerdict := CheckerNotApplicable
 			for _, chk := range spec.Checkers {
-				if ok, failMsg := chk.CheckEvents(r.ObsEvents, r.TargetHits > 0); !ok {
-					report.CheckerViolations[r.Arch] = append(report.CheckerViolations[r.Arch], failMsg)
+				v, msg := chk.CheckEvents4(r.Arch, r.ObsEvents, r.TargetHits > 0, spec.Applicability)
+				switch v {
+				case CheckerViolated:
+					archVerdict = CheckerViolated
+					report.CheckerViolations[r.Arch] = append(report.CheckerViolations[r.Arch], msg)
 					violatingArchSet[r.Arch] = true
 					if chk.isPrePhase() {
 						preViolation = true
 					} else {
 						postViolation = true
 					}
+				case CheckerMissingInput:
+					report.MissingInputs[r.Arch] = append(report.MissingInputs[r.Arch], msg)
+					if archVerdict != CheckerViolated {
+						archVerdict = CheckerMissingInput
+					}
+				case CheckerSatisfied:
+					if archVerdict == CheckerNotApplicable {
+						archVerdict = CheckerSatisfied
+					}
 				}
 			}
+			if spec.CustomEval != nil {
+				snap := BuildResourceObs(r.Arch, "", r.ObsEvents, spec.ObsBindings)
+				cres := spec.CustomEval(snap)
+				if len(cres.SoftAdvisories) > 0 {
+					report.SoftAdvisories = append(report.SoftAdvisories, cres.SoftAdvisories...)
+				}
+				switch cres.Verdict {
+				case CheckerViolated:
+					archVerdict = CheckerViolated
+					msg := cres.Reason
+					if len(cres.FailedChecks) > 0 {
+						msg = strings.Join(cres.FailedChecks, "; ")
+					}
+					report.CheckerViolations[r.Arch] = append(report.CheckerViolations[r.Arch], msg)
+					violatingArchSet[r.Arch] = true
+					postViolation = true
+				case CheckerMissingInput:
+					report.MissingInputs[r.Arch] = append(report.MissingInputs[r.Arch], cres.MissingInputs...)
+					if archVerdict != CheckerViolated {
+						archVerdict = CheckerMissingInput
+					}
+				case CheckerSatisfied:
+					if archVerdict == CheckerNotApplicable {
+						archVerdict = CheckerSatisfied
+					}
+				}
+			}
+			report.CheckerVerdicts[r.Arch] = string(archVerdict)
 		}
 	}
 	report.AllArchHit = allHit

@@ -3,19 +3,24 @@ package xarch
 import (
 	"context"
 	"math"
+	"strings"
 
 	"github.com/google/syzkaller/prog"
 )
 
 // RunHeuristicCampaign executes Phase-2 difference-oriented heuristic mutations on a
-// minimized, dynamically probed SeedProfile according to SiteSpec.MismatchType.
+// minimized, dynamically probed SeedProfile according to SiteSpec.Engine and MismatchType.
 func (c *Coordinator) RunHeuristicCampaign(ctx context.Context, profile *SeedProfile) {
 	if profile == nil || ctx.Err() != nil {
 		return
 	}
 	mtype := MismatchGeneric
-	if c.cfg.SiteSpec != nil && c.cfg.SiteSpec.MismatchType != "" {
-		mtype = c.cfg.SiteSpec.MismatchType
+	engine := ""
+	if c.cfg.SiteSpec != nil {
+		if c.cfg.SiteSpec.MismatchType != "" {
+			mtype = c.cfg.SiteSpec.MismatchType
+		}
+		engine = strings.ToUpper(strings.TrimSpace(c.cfg.SiteSpec.Engine))
 	}
 
 	// Build target mutation contexts:
@@ -63,16 +68,7 @@ func (c *Coordinator) RunHeuristicCampaign(ctx context.Context, profile *SeedPro
 			return
 		}
 		pp := &profile.Params[tgt.paramIdx]
-		var dict []uint64
-		switch mtype {
-		case MismatchWidthSign:
-			dict = widthSignMutationValues(pp.Ref, c.cfg.SiteSpec)
-		case MismatchMissingState:
-			dict = missingStateMutationValues(pp.Ref, c.cfg.SiteSpec)
-		default:
-			dict = append(widthSignMutationValues(pp.Ref, c.cfg.SiteSpec),
-				missingStateMutationValues(pp.Ref, c.cfg.SiteSpec)...)
-		}
+		dict := engineAwareMutationValues(pp.Ref, c.cfg.SiteSpec, engine, mtype)
 
 		for _, val := range dict {
 			if ctx.Err() != nil {
@@ -92,10 +88,81 @@ func (c *Coordinator) RunHeuristicCampaign(ctx context.Context, profile *SeedPro
 			}
 		}
 
-		// Directional / Binary-Search Pruning for scalar parameters on width/sign or threshold targets.
-		if !pp.Ref.IsFlags && (mtype == MismatchWidthSign || mtype == MismatchGeneric) {
+		// Directional / Binary-Search Pruning for scalar parameters on width/sign, ORD, or generic targets.
+		if !pp.Ref.IsFlags && (mtype == MismatchWidthSign || mtype == MismatchGeneric || engine == "ORD" || engine == "WS" || engine == "WT" || engine == "B1") {
 			c.directionalSearchParam(ctx, tgt.baseProg, pp)
 		}
+	}
+}
+
+// engineAwareMutationValues combines static_analyzer engine-specific domain values
+// (ORD hugepage orders, P1/XV/EC/XA non-present/PROT_NONE/swap transitions, WS/WT/B1
+// cross-boundary bitwidth truncation) with the 2-class heuristic dictionaries.
+func engineAwareMutationValues(ref ParamRef, spec *SiteSpec, engine string, mtype MismatchType) []uint64 {
+	var vals []uint64
+	switch engine {
+	case "ORD":
+		// Page-size-derived hugepage allocation & split boundaries (4K/16K/64K/2M/512M/1G + split flags).
+		if ref.IsFlags {
+			for _, v := range []uint64{
+				0x0, 0x3, // FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE
+				4, 9, 14, 21, // MADV_DONTNEED, MADV_REMOVE, MADV_HUGEPAGE, MADV_PAGEOUT
+				0x21, // MAP_SHARED | MAP_ANONYMOUS
+			} {
+				vals = appendUniqueU64(vals, v)
+			}
+		} else if !ref.IsLen {
+			for _, v := range []uint64{0x10000, 0x200000, 0x400000, 0x20000000, 0x40000000} {
+				vals = appendUniqueU64(vals, v)
+			}
+		}
+		for _, v := range widthSignMutationValues(ref, spec) {
+			vals = appendUniqueU64(vals, v)
+		}
+		return trimU64(vals, 16)
+
+	case "P1", "XV", "EC", "XA":
+		// Page-table state transitions producing PROT_NONE / non-present / swap / hugepage entries.
+		if ref.IsFlags {
+			for _, v := range []uint64{
+				0,            // PROT_NONE
+				1, 3, 5, 7,   // PROT_READ / RW / RX / RWX
+				4, 9, 14, 21, // MADV_DONTNEED, MADV_REMOVE, MADV_HUGEPAGE, MADV_PAGEOUT
+			} {
+				vals = appendUniqueU64(vals, v)
+			}
+		}
+		for _, v := range missingStateMutationValues(ref, spec) {
+			vals = appendUniqueU64(vals, v)
+		}
+		return trimU64(vals, 16)
+
+	case "WS", "WT", "B1":
+		// Explicit >4GB / 32-bit sign & truncation stress (e.g. 0x140000000 for LPAE 64->32 truncation).
+		if !ref.IsFlags && !ref.IsLen {
+			for _, v := range []uint64{0x7fffffff, 0x80000000, 0xffffffff, 0x100000000, 0x140000000} {
+				vals = appendUniqueU64(vals, v)
+			}
+		}
+		for _, v := range widthSignMutationValues(ref, spec) {
+			vals = appendUniqueU64(vals, v)
+		}
+		return trimU64(vals, 16)
+	}
+
+	switch mtype {
+	case MismatchWidthSign:
+		return widthSignMutationValues(ref, spec)
+	case MismatchMissingState:
+		return missingStateMutationValues(ref, spec)
+	default:
+		for _, v := range widthSignMutationValues(ref, spec) {
+			vals = appendUniqueU64(vals, v)
+		}
+		for _, v := range missingStateMutationValues(ref, spec) {
+			vals = appendUniqueU64(vals, v)
+		}
+		return trimU64(vals, 18)
 	}
 }
 

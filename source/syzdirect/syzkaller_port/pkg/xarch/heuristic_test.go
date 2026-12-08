@@ -306,6 +306,108 @@ func TestMissingStateAndAttributionEdgeCases(t *testing.T) {
 	}
 }
 
+func TestStaticAnalyzer4StateCheckersAndResourceObsBridge(t *testing.T) {
+	// 1. 32-bit WS truncation checker (FitsUnsignedBits(val, 32)) must return:
+	//    - not_applicable on 64-bit amd64/arm64/riscv64
+	//    - violated on 32-bit arm when val == 0x140000000 (>4GB)
+	//    - satisfied on 32-bit arm when val == 0x40000000
+	//    - missing_input on 32-bit arm when targetHit==true but ObsEvent was absent
+	wsSpec := &SiteSpec{
+		RowNo:        300,
+		Engine:       "WS",
+		MismatchType: MismatchWidthSign,
+		Applicability: &ApplicabilitySpec{
+			Archs:       []string{"arm"},
+			PointerBits: 32,
+		},
+		Checkers: []ObsCheckerSpec{
+			{
+				ID:             "primary:fits_unsigned_32",
+				ObsID:          1,
+				Phase:          "pre",
+				Field:          "val",
+				Op:             "fits_unsigned_bits",
+				RHS:            32,
+				RequirePresent: true,
+			},
+		},
+		SoftAdvisories: []string{"advisory: check caller bounds"},
+	}
+
+	if v, _ := wsSpec.Checkers[0].CheckEvents4("amd64", []direct.ObsEvent{{ObsID: 1, Phase: ObsPhasePreArch, Val: 0x140000000}}, true, wsSpec.Applicability); v != CheckerNotApplicable {
+		t.Fatalf("expected not_applicable on 64-bit amd64, got %s", v)
+	}
+	if v, _ := wsSpec.Checkers[0].CheckEvents4("arm", nil, true, wsSpec.Applicability); v != CheckerMissingInput {
+		t.Fatalf("expected missing_input on arm without obs, got %s", v)
+	}
+	if v, _ := wsSpec.Checkers[0].CheckEvents4("arm", []direct.ObsEvent{{ObsID: 1, Phase: ObsPhasePreArch, Val: 0x40000000}}, true, wsSpec.Applicability); v != CheckerSatisfied {
+		t.Fatalf("expected satisfied on arm with 1GB addr, got %s", v)
+	}
+	if v, _ := wsSpec.Checkers[0].CheckEvents4("arm", []direct.ObsEvent{{ObsID: 1, Phase: ObsPhasePreArch, Val: 0x140000000}}, true, wsSpec.Applicability); v != CheckerViolated {
+		t.Fatalf("expected violated on arm with 5GB addr, got %s", v)
+	}
+
+	// 2. Plug a static_analyzer go_checkers EvalRow00186-style CustomEval (riscv pud_leaf EC bug)
+	//    via ObsBindings -> BuildResourceObs -> EvaluateWithSpec!
+	ecSpec := &SiteSpec{
+		RowNo:        186,
+		Engine:       "EC",
+		MismatchType: MismatchMissingState,
+		ObsBindings: []ObsBinding{
+			{ObsID: 5, Phase: "post", Field: "Flags", Key: "pud_leaf"},
+		},
+		CustomEval: func(obs ResourceObsSnapshot) ResourceCheckResult {
+			fam, _ := CanonicalArch(obs.Arch)
+			if fam != "riscv" {
+				return ResourceCheckResult{RowNo: 186, Verdict: CheckerNotApplicable}
+			}
+			v, ok := obs.Flags["pud_leaf"]
+			if !ok {
+				return ResourceCheckResult{RowNo: 186, Verdict: CheckerMissingInput, MissingInputs: []string{"Flags:pud_leaf"}}
+			}
+			if !v {
+				return ResourceCheckResult{
+					RowNo:        186,
+					Verdict:      CheckerViolated,
+					FailedChecks: []string{"primary:ec_expect_true:pud_leaf"},
+				}
+			}
+			return ResourceCheckResult{RowNo: 186, Verdict: CheckerSatisfied, OK: true}
+		},
+	}
+
+	ecResults := []*ArchResult{
+		{
+			Arch: "amd64", Status: queue.Success, TargetHits: 1,
+			Calls:     []CallOutcome{{CallName: "mprotect", Errno: 0}},
+			ObsEvents: []direct.ObsEvent{{ObsID: 5, Phase: ObsPhasePostArch, Val: 1}},
+		},
+		{
+			Arch: "arm64", Status: queue.Success, TargetHits: 1,
+			Calls:     []CallOutcome{{CallName: "mprotect", Errno: 0}},
+			ObsEvents: []direct.ObsEvent{{ObsID: 5, Phase: ObsPhasePostArch, Val: 1}},
+		},
+		{
+			Arch: "riscv64", Status: queue.Success, TargetHits: 1,
+			Calls:     []CallOutcome{{CallName: "mprotect", Errno: 0}},
+			ObsEvents: []direct.ObsEvent{{ObsID: 5, Phase: ObsPhasePostArch, Flags: ObsFlagIsZero, Val: 0}},
+		},
+	}
+	tier, rep := EvaluateWithSpec([]byte("mprotect()"), ecResults, 0, ecSpec)
+	if tier != VerdictObsMismatch || rep == nil {
+		t.Fatalf("expected VerdictObsMismatch from CustomEval EvalRow00186, got tier=%v", tier)
+	}
+	if rep.SiteRowNo != 186 || rep.SiteEngine != "EC" {
+		t.Fatalf("expected SiteRowNo=186 SiteEngine=EC, got %d %q", rep.SiteRowNo, rep.SiteEngine)
+	}
+	if rep.CheckerVerdicts["amd64"] != string(CheckerNotApplicable) || rep.CheckerVerdicts["riscv64"] != string(CheckerViolated) {
+		t.Fatalf("unexpected 4-state verdicts: %+v", rep.CheckerVerdicts)
+	}
+	if rep.Attribution == nil || rep.Attribution.Category != "arch_specific_producer_mismatch" {
+		t.Fatalf("unexpected attribution: %+v", rep.Attribution)
+	}
+}
+
 func containsAll(s string, subs ...string) bool {
 	for _, sub := range subs {
 		if !containsStr(s, sub) {
