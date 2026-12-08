@@ -42,12 +42,13 @@ type RealArchPool struct {
 	reporter  *report.Reporter
 	execQueue *queue.PlainQueue
 
-	readyOnce    sync.Once
-	readyCh      chan struct{}
-	mu           sync.RWMutex
-	enabledNames map[string]bool
-	execOpts     flatrpc.ExecOpts
-	maxSignal    signal.Signal
+	readyOnce      sync.Once
+	readyCh        chan struct{}
+	mu             sync.RWMutex
+	enabledNames   map[string]bool
+	execOpts       flatrpc.ExecOpts
+	maxSignal      signal.Signal
+	lastCrashTitle string
 }
 
 // NewRealArchPool initializes one architecture pool (e.g. linux/amd64, linux/arm64, linux/riscv64).
@@ -171,6 +172,9 @@ func (p *RealArchPool) runVMInstance(ctx context.Context, inst *vm.Instance, upd
 			continue
 		}
 		_ = p.reporter.Symbolize(rep)
+		p.mu.Lock()
+		p.lastCrashTitle = rep.Title
+		p.mu.Unlock()
 		log.Logf(0, "[xarch:%s] VM #%d CRASH: %s", p.name, inst.Index(), rep.Title)
 		crashDir := filepath.Join(p.cfg.Workdir, "crashes", p.name)
 		_ = os.MkdirAll(crashDir, 0755)
@@ -252,7 +256,13 @@ func (p *RealArchPool) Execute(ctx context.Context, progBytes []byte) *ArchResul
 	}
 	p.execQueue.Submit(req)
 	res := req.Wait(ctx)
-	return convertQueueResult(p.name, archProg, res, p.hitIndex)
+	out := convertQueueResult(p.name, archProg, res, p.hitIndex)
+	if out.Crashed {
+		p.mu.RLock()
+		out.CrashTitle = p.lastCrashTitle
+		p.mu.RUnlock()
+	}
+	return out
 }
 
 func convertQueueResult(arch string, p *prog.Prog, res *queue.Result, hitIndex uint32) *ArchResult {
@@ -306,6 +316,7 @@ func convertQueueResult(arch string, p *prog.Prog, res *queue.Result, hitIndex u
 			out.Calls = append(out.Calls, CallOutcome{
 				CallName:  callName,
 				Errno:     ci.Error,
+				RetVal:    ci.RetVal,
 				Flags:     ci.Flags,
 				MinDist:   ci.MinDist,
 				HitCounts: hits,

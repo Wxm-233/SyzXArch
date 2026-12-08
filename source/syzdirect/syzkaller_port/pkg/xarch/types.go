@@ -61,6 +61,7 @@ func (v VerdictTier) String() string {
 type CallOutcome struct {
 	CallName  string
 	Errno     int32
+	RetVal    uint64
 	Flags     flatrpc.CallFlag
 	MinDist   uint32
 	HitCounts map[uint32]uint32
@@ -73,6 +74,7 @@ type ArchResult struct {
 	Arch        string
 	Status      queue.Status
 	Err         string
+	CrashTitle  string
 	Crashed     bool
 	Hanged      bool
 	DeserFailed bool
@@ -145,29 +147,47 @@ func (s ObsPropertySummary) Signature() PropertySignature {
 	}
 }
 
+// AttributionInfo classifies root-cause side/layer for a confirmed discrepancy.
+type AttributionInfo struct {
+	Category       string   `json:"category"`
+	Side           string   `json:"side"`       // "producer", "consumer", "global", "unknown"
+	LayerHint      string   `json:"layer_hint"` // "arch_layer", "common_layer", "boundary_unknown"
+	AffectedArchs  []string `json:"affected_archs,omitempty"`
+	NeedsLLMReview bool     `json:"needs_llm_review,omitempty"`
+	Summary        string   `json:"summary"`
+}
+
 // DiffReport captures a confirmed cross-architecture discrepancy.
 type DiffReport struct {
-	Timestamp   time.Time                       `json:"timestamp"`
-	Tier        string                          `json:"tier"`
-	Reason      string                          `json:"reason"`
-	HitIndex    uint32                          `json:"hit_index"`
-	AllArchHit  bool                            `json:"all_arch_hit"`
-	Prog        string                          `json:"prog"`
-	ArchStatus  map[string]string               `json:"arch_status"`
-	ArchMinDist map[string]uint32               `json:"arch_min_dist"`
-	ArchHits    map[string]uint32               `json:"arch_hits"`
-	CallErrnos  map[string][]int32              `json:"call_errnos"`
-	ObsProps    map[string][]ObsPropertySummary `json:"obs_props,omitempty"`
+	Timestamp         time.Time                       `json:"timestamp"`
+	Tier              string                          `json:"tier"`
+	Reason            string                          `json:"reason"`
+	HitIndex          uint32                          `json:"hit_index"`
+	AllArchHit        bool                            `json:"all_arch_hit"`
+	Prog              string                          `json:"prog"`
+	ArchStatus        map[string]string               `json:"arch_status"`
+	ArchMinDist       map[string]uint32               `json:"arch_min_dist"`
+	ArchHits          map[string]uint32               `json:"arch_hits"`
+	CallErrnos        map[string][]int32              `json:"call_errnos"`
+	CallRetVals       map[string][]uint64             `json:"call_retvals,omitempty"`
+	CheckerViolations map[string][]string             `json:"checker_violations,omitempty"`
+	ObsProps          map[string][]ObsPropertySummary `json:"obs_props,omitempty"`
+	Attribution       *AttributionInfo                `json:"attribution,omitempty"`
 }
 
 // Stats tracks live cross-arch fuzzing progress.
 type Stats struct {
-	TotalExecs       atomic.Uint64
-	AllArchHits      atomic.Uint64
-	DeserSkips       atomic.Uint64
-	TargetLossDrops  atomic.Uint64
-	Tier1HardCrashes atomic.Uint64
-	Tier2ObsMismatch atomic.Uint64
-	Tier3SoftBoosts  atomic.Uint64
-	FlakyFiltered    atomic.Uint64
+	TotalExecs         atomic.Uint64
+	AllArchHits        atomic.Uint64
+	DeserSkips         atomic.Uint64
+	TargetLossDrops    atomic.Uint64
+	Tier1HardCrashes   atomic.Uint64
+	Tier2ObsMismatch   atomic.Uint64
+	Tier3SoftBoosts    atomic.Uint64
+	FlakyFiltered      atomic.Uint64
+	MinimizedSeeds     atomic.Uint64
+	ProbedSeeds        atomic.Uint64
+	HeuristicExecs     atomic.Uint64
+	PrunedIntervals    atomic.Uint64
+	CoupledGroupsFound atomic.Uint64
 }
