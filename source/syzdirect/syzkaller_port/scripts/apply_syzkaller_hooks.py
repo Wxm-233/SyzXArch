@@ -38,23 +38,36 @@ def replace_once(src: str, old: str, new: str, label: str) -> str:
 def patch_flatrpc_fbs(root: str) -> None:
     path = os.path.join(root, "pkg", "flatrpc", "flatrpc.fbs")
     src = read_text(path)
-    if MARKER in src:
-        print(f"[=] {path} already hooked.")
-        return
+    changed = False
+    if MARKER not in src:
+        old = "\t// Comparison operands.\n\tcomps\t\t\t:[ComparisonRaw];\n}"
+        new = (
+            "\t// Comparison operands.\n"
+            "\tcomps\t\t\t:[ComparisonRaw];\n"
+            f"\t// {MARKER}: SyzDirect / SyzXArch KCOV extended feedback.\n"
+            "\tmin_dist\t\t:uint32 = 4294967295;\n"
+            "\thit_pairs\t\t:[uint32];\n"
+            "\tobs_events\t\t:[uint64];\n"
+            "}"
+        )
+        src = replace_once(src, old, new, "flatrpc.fbs CallInfoRaw")
+        changed = True
 
-    old = "\t// Comparison operands.\n\tcomps\t\t\t:[ComparisonRaw];\n}"
-    new = (
-        "\t// Comparison operands.\n"
-        "\tcomps\t\t\t:[ComparisonRaw];\n"
-        f"\t// {MARKER}: SyzDirect / SyzXArch KCOV extended feedback.\n"
-        "\tmin_dist\t\t:uint32 = 4294967295;\n"
-        "\thit_pairs\t\t:[uint32];\n"
-        "\tobs_events\t\t:[uint64];\n"
-        "}"
-    )
-    src = replace_once(src, old, new, "flatrpc.fbs CallInfoRaw")
-    write_text(path, src)
-    print(f"[+] Hooked {path}")
+    retval_marker = "SYZXARCH_RETVAL_V1"
+    if retval_marker not in src:
+        src = replace_once(
+            src,
+            "\tobs_events\t\t:[uint64];\n}",
+            f"\tobs_events\t\t:[uint64];\n\tret_val\t\t\t:uint64 = 0; // {retval_marker}\n}}",
+            "flatrpc.fbs CallInfoRaw ret_val",
+        )
+        changed = True
+
+    if changed:
+        write_text(path, src)
+        print(f"[+] Hooked {path}")
+    else:
+        print(f"[=] {path} already hooked.")
 
 
 def patch_executor_linux_h(root: str) -> None:
@@ -298,6 +311,36 @@ def patch_executor_cc(root: str) -> None:
     print(f"[+] Hooked {path}")
 
 
+def patch_executor_retval(root: str) -> None:
+    path = os.path.join(root, "executor", "executor.cc")
+    src = read_text(path)
+    retval_marker = "SYZXARCH_RETVAL_V1"
+    if retval_marker in src:
+        print(f"[=] {path} retval already hooked.")
+        return
+
+    src = replace_once(
+        src,
+        "void write_output(int index, cover_t* cov, rpc::CallFlag flags, uint32 error, bool all_signal)",
+        f"void write_output(int index, cover_t* cov, rpc::CallFlag flags, uint32 error, bool all_signal, uint64 ret_val = 0) // {retval_marker}",
+        "executor.cc write_output signature ret_val",
+    )
+    src = replace_once(
+        src,
+        "\tif (!obs_events_off.IsNull())\n\t\tbuilder.add_obs_events(obs_events_off);",
+        "\tif (!obs_events_off.IsNull())\n\t\tbuilder.add_obs_events(obs_events_off);\n\tif (ret_val != 0)\n\t\tbuilder.add_ret_val(ret_val);",
+        "executor.cc builder.add_ret_val",
+    )
+    src = replace_once(
+        src,
+        "\twrite_output(th->call_index, &th->cov, flags, reserrno, all_signal);",
+        "\twrite_output(th->call_index, &th->cov, flags, reserrno, all_signal, finished ? (uint64)th->res : 0);",
+        "executor.cc write_call_output ret_val",
+    )
+    write_text(path, src)
+    print(f"[+] Hooked {path} for syscall ret_val")
+
+
 def patch_fuzzer_pkg(root: str) -> None:
     fuzzer_go = os.path.join(root, "pkg", "fuzzer", "fuzzer.go")
     src = read_text(fuzzer_go)
@@ -511,6 +554,25 @@ func (mgr *Manager) initDirectController(enabled map[*prog.Syscall]bool) *direct
         )
         changed = True
 
+    sitespec_marker = "SYZXARCH_SITESPEC_HOOK_V1"
+    if sitespec_marker not in src:
+        src = replace_once(
+            src,
+            '\tflagXArchReruns  = flag.Int("xarch-reruns", 2, "stability confirmation reruns for Tier 2/3 cross-arch diffs")',
+            (
+                '\tflagXArchReruns  = flag.Int("xarch-reruns", 2, "stability confirmation reruns for Tier 2/3 cross-arch diffs")\n'
+                f'\tflagSiteSpec     = flag.String("sitespec", "", "SyzXArch mismatch site specification JSON file") // {sitespec_marker}'
+            ),
+            "manager.go sitespec CLI flag",
+        )
+        src = replace_once(
+            src,
+            "\t\t\tCallFile:        *flagCallFile,\n",
+            "\t\t\tCallFile:        *flagCallFile,\n\t\t\tSiteSpecPath:    *flagSiteSpec,\n",
+            "manager.go pass SiteSpecPath",
+        )
+        changed = True
+
     if changed:
         write_text(mgr_go, src)
         print(f"[+] Hooked {mgr_go}")
@@ -527,6 +589,7 @@ def main() -> int:
     patch_executor_linux_h(root)
     patch_executor_runtime_pagesize(root)
     patch_executor_cc(root)
+    patch_executor_retval(root)
     patch_fuzzer_pkg(root)
     patch_syz_manager(root)
     print("[+] All 4 upstream Syzkaller hook points applied cleanly.")
