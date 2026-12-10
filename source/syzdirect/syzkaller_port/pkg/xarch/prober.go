@@ -599,8 +599,12 @@ func pairwiseCandidateValues(pp ProbedParam, spec *SiteSpec) []uint64 {
 func (c *Coordinator) execForProbe(ctx context.Context, p *prog.Prog) (VerdictTier, []*ArchResult, bool) {
 	progBytes := p.Serialize()
 	results := c.ExecuteAll(ctx, progBytes)
+	if ctx.Err() != nil {
+		return VerdictNone, nil, false
+	}
 	c.stats.TotalExecs.Add(1)
 	c.stats.HeuristicExecs.Add(1)
+	c.portability.Record(progBytes, results)
 
 	for _, r := range results {
 		if r == nil || r.DeserFailed {
@@ -610,10 +614,15 @@ func (c *Coordinator) execForProbe(ctx context.Context, p *prog.Prog) (VerdictTi
 	}
 	combinedDist, allHit := c.recordExecutionMetrics(p, results)
 	if !allHit {
+		c.feedback.Observe(progBytes, results, VerdictNone, nil)
 		return VerdictNone, results, false
 	}
 
 	tier, rep := c.evaluateAndConfirm(ctx, progBytes, results)
+	if ctx.Err() != nil {
+		return VerdictNone, nil, false
+	}
+	c.feedback.Observe(progBytes, results, tier, rep)
 	c.handleVerdict(tier, rep, p, combinedDist, allHit)
 	return tier, results, allHit
 }

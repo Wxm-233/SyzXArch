@@ -573,6 +573,26 @@ func (mgr *Manager) initDirectController(enabled map[*prog.Syscall]bool) *direct
         )
         changed = True
 
+    seeds_marker = "SYZXARCH_SEEDS_HOOK_V1"
+    if seeds_marker not in src:
+        src = replace_once(
+            src,
+            f'\tflagSiteSpec     = flag.String("sitespec", "", "SyzXArch mismatch site specification JSON file") // {sitespec_marker}',
+            (
+                f'\tflagSiteSpec     = flag.String("sitespec", "", "SyzXArch mismatch site specification JSON file") // {sitespec_marker}\n'
+                f'\tflagXArchSeeds   = flag.String("xarch-seeds", "", "optional directory of initial .prog seeds for multi-arch replay/fuzzing") // {seeds_marker}\n'
+                '\tflagXArchSeedOnly = flag.Bool("xarch-seed-only", false, "exit cleanly after replaying -xarch-seeds and Phase-2 on hits")'
+            ),
+            "manager.go xarch seeds CLI flags",
+        )
+        src = replace_once(
+            src,
+            "\t\t\tStabilityReruns: *flagXArchReruns,\n",
+            "\t\t\tStabilityReruns: *flagXArchReruns,\n\t\t\tSeedDir:         *flagXArchSeeds,\n\t\t\tSeedOnly:        *flagXArchSeedOnly,\n",
+            "manager.go pass SeedDir/SeedOnly",
+        )
+        changed = True
+
     if changed:
         write_text(mgr_go, src)
         print(f"[+] Hooked {mgr_go}")

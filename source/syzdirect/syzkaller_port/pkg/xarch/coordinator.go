@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -27,6 +28,8 @@ type CoordinatorConfig struct {
 	StabilityReruns  int       // reruns to confirm Tier 2/3 stability (default 2)
 	MaxCorpus        int       // cap on in-memory corpus entries
 	DisableHeuristic bool      // disable Phase-2 heuristic probing/mutation when true
+	SeedDir          string    // optional directory of initial .prog seeds to replay first
+	SeedOnly         bool      // stop cleanly after evaluating SeedDir (and optional Phase-2 on hits)
 	Logf             func(level int, msg string, args ...any)
 }
 
@@ -43,10 +46,12 @@ type corpusEntry struct {
 type Coordinator struct {
 	cfg     CoordinatorConfig
 	archs   []ArchExecutor
-	primary ArchExecutor // reference prog.Target used for generation/mutation
-	ct      *prog.ChoiceTable
-	direct  *direct.Controller
-	stats   Stats
+	primary     ArchExecutor // reference prog.Target used for generation/mutation
+	ct          *prog.ChoiceTable
+	direct      *direct.Controller
+	stats       Stats
+	portability *PortabilityMonitor
+	feedback    *PropertyFeedbackTracker
 
 	mu              sync.RWMutex
 	corpus          []*corpusEntry
@@ -133,6 +138,8 @@ func NewCoordinator(cfg CoordinatorConfig, archs []ArchExecutor) (*Coordinator, 
 		primary:       primary,
 		ct:            ct,
 		direct:        dirCtrl,
+		portability:   NewPortabilityMonitor(25),
+		feedback:      NewPropertyFeedbackTracker(cfg.SiteSpec, 25),
 		corpusHashes:  make(map[hash.Sig]bool),
 		probedSigs:    make(map[hash.Sig]bool),
 		bestDistArch:  bestDist,
@@ -148,8 +155,22 @@ func NewCoordinator(cfg CoordinatorConfig, archs []ArchExecutor) (*Coordinator, 
 	return c, nil
 }
 
+// Portability returns the live cross-arch execution portability monitor.
+func (c *Coordinator) Portability() *PortabilityMonitor { return c.portability }
+
+// Feedback returns the live static-analysis property feedback tracker.
+func (c *Coordinator) Feedback() *PropertyFeedbackTracker { return c.feedback }
+
 // Run launches the synchronous multi-arch fuzzing workers until ctx is canceled.
 func (c *Coordinator) Run(ctx context.Context) {
+	if c.cfg.SeedDir != "" {
+		c.runSeedDir(ctx, c.cfg.SeedDir)
+		c.logAndDumpStats()
+		if c.cfg.SeedOnly || ctx.Err() != nil {
+			return
+		}
+	}
+
 	go c.statsLoop(ctx)
 
 	var wg sync.WaitGroup
@@ -169,6 +190,106 @@ func (c *Coordinator) Run(ctx context.Context) {
 		}(w)
 	}
 	wg.Wait()
+}
+
+func (c *Coordinator) runSeedDir(ctx context.Context, dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		c.cfg.Logf(0, "xarch: failed to read seed dir %s: %v", dir, err)
+		return
+	}
+	var paths []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			paths = append(paths, filepath.Join(dir, e.Name()))
+		}
+	}
+	sort.Strings(paths)
+	if len(paths) == 0 {
+		return
+	}
+	c.cfg.Logf(0, "xarch: replaying %d initial seeds from %s across %d architectures (workers=%d)...",
+		len(paths), dir, len(c.archs), c.cfg.Workers)
+
+	jobs := make(chan string, len(paths))
+	for _, path := range paths {
+		jobs <- path
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	workers := c.cfg.Workers
+	if workers > len(paths) {
+		workers = len(paths)
+	}
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for path := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil || len(raw) == 0 {
+					continue
+				}
+				c.EvaluateRawSeed(ctx, raw)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// If any initial seeds hit the target on all architectures and heuristic mode is enabled,
+	// run Phase-2 on them before returning (or before entering the main fuzzing loop).
+	if !c.cfg.DisableHeuristic && ctx.Err() == nil {
+		for ctx.Err() == nil {
+			entry := c.popUnprobedTarget()
+			if entry == nil {
+				break
+			}
+			profile := c.RunPhase2OnSeed(ctx, entry.prog)
+			if profile != nil {
+				c.mu.Lock()
+				entry.prog = profile.BaseProg.Clone()
+				entry.profile = profile
+				c.mu.Unlock()
+			}
+		}
+	}
+	c.cfg.Logf(0, "xarch: finished replaying %d seeds from %s", len(paths), dir)
+}
+
+// EvaluateRawSeed broadcasts raw serialized prog bytes to all architectures without
+// requiring pre-filtering, so cross-arch deserialization failures are also measured accurately.
+func (c *Coordinator) EvaluateRawSeed(ctx context.Context, rawBytes []byte) (VerdictTier, *DiffReport) {
+	results := c.ExecuteAll(ctx, rawBytes)
+	if ctx.Err() != nil {
+		return VerdictNone, nil
+	}
+	c.stats.TotalExecs.Add(1)
+	c.portability.Record(rawBytes, results)
+
+	for _, r := range results {
+		if r == nil || r.DeserFailed {
+			c.stats.DeserSkips.Add(1)
+			return VerdictNone, nil
+		}
+	}
+
+	p, err := c.primary.Target().Deserialize(rawBytes, prog.NonStrict)
+	if err != nil || p == nil || len(p.Calls) == 0 {
+		return VerdictNone, nil
+	}
+	combinedDist, allHit := c.recordExecutionMetrics(p, results)
+	tier, rep := c.evaluateAndConfirm(ctx, rawBytes, results)
+	if ctx.Err() != nil {
+		return VerdictNone, nil
+	}
+	c.feedback.Observe(rawBytes, results, tier, rep)
+	c.handleVerdict(tier, rep, p, combinedDist, allHit)
+	c.maybeAddToCorpus(p, combinedDist, allHit)
+	return tier, rep
 }
 
 // ExecuteAll broadcasts the exact same serialized program to every architecture
@@ -194,7 +315,11 @@ func (c *Coordinator) ExecuteAll(ctx context.Context, progBytes []byte) []*ArchR
 func (c *Coordinator) EvaluateProgram(ctx context.Context, p *prog.Prog, fromTargetPhase bool) (VerdictTier, *DiffReport) {
 	progBytes := p.Serialize()
 	results := c.ExecuteAll(ctx, progBytes)
+	if ctx.Err() != nil {
+		return VerdictNone, nil
+	}
 	c.stats.TotalExecs.Add(1)
+	c.portability.Record(progBytes, results)
 
 	// Abort if any architecture failed deserialization (arch-incompatible construct).
 	for _, r := range results {
@@ -210,11 +335,16 @@ func (c *Coordinator) EvaluateProgram(ctx context.Context, p *prog.Prog, fromTar
 	// Phase B rule (design doc): if a mutant derived from a Target Corpus seed
 	// stops reaching the target boundary on any architecture, discard it.
 	if fromTargetPhase && !allHit {
+		c.feedback.Observe(progBytes, results, VerdictNone, nil)
 		c.stats.TargetLossDrops.Add(1)
 		return VerdictNone, nil
 	}
 
 	tier, rep := c.evaluateAndConfirm(ctx, progBytes, results)
+	if ctx.Err() != nil {
+		return VerdictNone, nil
+	}
+	c.feedback.Observe(progBytes, results, tier, rep)
 	c.handleVerdict(tier, rep, p, combinedDist, allHit)
 
 	// Add interesting / distance-improving / all-arch-hitting seeds to corpus.
@@ -532,7 +662,10 @@ func (c *Coordinator) logAndDumpStats() {
 	boostN := len(c.boostQueue)
 	c.mu.RUnlock()
 
-	c.cfg.Logf(0, "xarch stats: execs=%d heur_execs=%d all_hit=%d corpus=%d target=%d min=%d probed=%d coupled=%d pruned=%d boost=%d tier1=%d tier2=%d tier3=%d flaky=%d dist=%v",
+	portSnap := c.portability.Snapshot()
+	fbSnap := c.feedback.Snapshot()
+
+	c.cfg.Logf(0, "xarch stats: execs=%d heur_execs=%d all_hit=%d corpus=%d target=%d min=%d probed=%d coupled=%d pruned=%d boost=%d tier1=%d tier2=%d tier3=%d flaky=%d nonport=%.1f%% dist=%v",
 		c.stats.TotalExecs.Load(),
 		c.stats.HeuristicExecs.Load(),
 		c.stats.AllArchHits.Load(),
@@ -546,31 +679,37 @@ func (c *Coordinator) logAndDumpStats() {
 		c.stats.Tier2ObsMismatch.Load(),
 		c.stats.Tier3SoftBoosts.Load(),
 		c.stats.FlakyFiltered.Load(),
+		portSnap.NonPortableRatePct,
 		dists,
 	)
 
 	if c.cfg.Workdir != "" {
 		snapshot := map[string]any{
-			"total_execs":          c.stats.TotalExecs.Load(),
-			"heuristic_execs":      c.stats.HeuristicExecs.Load(),
-			"all_arch_hits":        c.stats.AllArchHits.Load(),
-			"deser_skips":          c.stats.DeserSkips.Load(),
-			"target_loss_drops":    c.stats.TargetLossDrops.Load(),
-			"minimized_seeds":      c.stats.MinimizedSeeds.Load(),
-			"probed_seeds":         c.stats.ProbedSeeds.Load(),
-			"coupled_groups_found": c.stats.CoupledGroupsFound.Load(),
-			"pruned_intervals":     c.stats.PrunedIntervals.Load(),
-			"tier1_hard_crashes":   c.stats.Tier1HardCrashes.Load(),
-			"tier2_obs_mismatch":   c.stats.Tier2ObsMismatch.Load(),
-			"tier3_soft_boosts":    c.stats.Tier3SoftBoosts.Load(),
-			"flaky_filtered":       c.stats.FlakyFiltered.Load(),
-			"corpus_size":          corpusN,
-			"target_corpus_size":   targetN,
-			"best_dist_per_arch":   dists,
+			"total_execs":              c.stats.TotalExecs.Load(),
+			"heuristic_execs":          c.stats.HeuristicExecs.Load(),
+			"all_arch_hits":            c.stats.AllArchHits.Load(),
+			"deser_skips":              c.stats.DeserSkips.Load(),
+			"target_loss_drops":        c.stats.TargetLossDrops.Load(),
+			"minimized_seeds":          c.stats.MinimizedSeeds.Load(),
+			"probed_seeds":             c.stats.ProbedSeeds.Load(),
+			"coupled_groups_found":     c.stats.CoupledGroupsFound.Load(),
+			"pruned_intervals":         c.stats.PrunedIntervals.Load(),
+			"tier1_hard_crashes":       c.stats.Tier1HardCrashes.Load(),
+			"tier2_obs_mismatch":       c.stats.Tier2ObsMismatch.Load(),
+			"tier3_soft_boosts":        c.stats.Tier3SoftBoosts.Load(),
+			"flaky_filtered":           c.stats.FlakyFiltered.Load(),
+			"corpus_size":              corpusN,
+			"target_corpus_size":       targetN,
+			"best_dist_per_arch":       dists,
+			"non_portable_rate_pct":    portSnap.NonPortableRatePct,
+			"portability_categories":   portSnap.CategoryCounts,
+			"property_feedback_counts": fbSnap.Counts,
 		}
 		if data, err := json.MarshalIndent(snapshot, "", "  "); err == nil {
 			_ = os.WriteFile(filepath.Join(c.cfg.Workdir, "xarch_stats.json"), data, 0644)
 		}
+		_ = c.portability.Save(c.cfg.Workdir)
+		_ = c.feedback.Save(c.cfg.Workdir)
 		if c.direct != nil {
 			if data, err := c.direct.DumpHitLogJSON(); err == nil {
 				_ = os.WriteFile(filepath.Join(c.cfg.Workdir, "hitLog.json"), data, 0644)

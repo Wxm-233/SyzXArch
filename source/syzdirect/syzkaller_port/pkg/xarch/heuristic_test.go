@@ -408,6 +408,132 @@ func TestStaticAnalyzer4StateCheckersAndResourceObsBridge(t *testing.T) {
 	}
 }
 
+func TestPortabilityMonitorAndPropertyFeedback(t *testing.T) {
+	// 1. PortabilityMonitor classification across all major non-portability causes.
+	pm := NewPortabilityMonitor(10)
+
+	// (a) Fully portable
+	if cat := pm.Record([]byte("getpid()"), []*ArchResult{
+		{Arch: "amd64", Status: queue.Success, TargetHits: 1, Calls: []CallOutcome{{CallName: "getpid", Errno: 0}}},
+		{Arch: "arm64", Status: queue.Success, TargetHits: 1, Calls: []CallOutcome{{CallName: "getpid", Errno: 0}}},
+		{Arch: "riscv64", Status: queue.Success, TargetHits: 1, Calls: []CallOutcome{{CallName: "getpid", Errno: 0}}},
+	}); cat != PortabilityOK {
+		t.Fatalf("expected PortabilityOK, got %s", cat)
+	}
+
+	// (b) Deserialization failure
+	if cat := pm.Record([]byte("arch_prctl()"), []*ArchResult{
+		{Arch: "amd64", Status: queue.Success},
+		{Arch: "arm64", DeserFailed: true, Err: "unknown call arch_prctl"},
+		{Arch: "riscv64", DeserFailed: true, Err: "unknown call arch_prctl"},
+	}); cat != PortabilityDeserFailed {
+		t.Fatalf("expected PortabilityDeserFailed, got %s", cat)
+	}
+
+	// (c) Syscall ENOSYS / EOPNOTSUPP
+	if cat := pm.Record([]byte("pkey_alloc()"), []*ArchResult{
+		{Arch: "amd64", Status: queue.Success, Calls: []CallOutcome{{CallName: "pkey_alloc", Errno: 0}}},
+		{Arch: "arm64", Status: queue.Success, Calls: []CallOutcome{{CallName: "pkey_alloc", Errno: linuxENOSYS}}},
+		{Arch: "riscv64", Status: queue.Success, Calls: []CallOutcome{{CallName: "pkey_alloc", Errno: linuxENOSYS}}},
+	}); cat != PortabilityArchSyscallUnavail {
+		t.Fatalf("expected PortabilityArchSyscallUnavail, got %s", cat)
+	}
+
+	// (d) Page-size / alignment EINVAL (e.g. 4K mmap on 64K arm64)
+	if cat := pm.Record([]byte("mmap()"), []*ArchResult{
+		{Arch: "amd64", Status: queue.Success, Calls: []CallOutcome{{CallName: "mmap", Errno: 0}}},
+		{Arch: "arm64", Status: queue.Success, Calls: []CallOutcome{{CallName: "mmap", Errno: linuxEINVAL}}},
+		{Arch: "riscv64", Status: queue.Success, Calls: []CallOutcome{{CallName: "mmap", Errno: 0}}},
+	}); cat != PortabilityAlignmentOrFlagDiff {
+		t.Fatalf("expected PortabilityAlignmentOrFlagDiff, got %s", cat)
+	}
+
+	// (e) Partial target hit (identical errnos, but target only hit on 2/3 archs)
+	if cat := pm.Record([]byte("mprotect()"), []*ArchResult{
+		{Arch: "amd64", Status: queue.Success, TargetHits: 2, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}},
+		{Arch: "arm64", Status: queue.Success, TargetHits: 0, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}},
+		{Arch: "riscv64", Status: queue.Success, TargetHits: 1, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}},
+	}); cat != PortabilityPartialTargetHit {
+		t.Fatalf("expected PortabilityPartialTargetHit, got %s", cat)
+	}
+
+	snap := pm.Snapshot()
+	if snap.TotalEvaluated != 5 || snap.FullyPortable != 1 || snap.NonPortable != 4 {
+		t.Fatalf("unexpected portability totals: %+v", snap)
+	}
+	if snap.CategoryCounts[string(PortabilityAlignmentOrFlagDiff)] != 1 || snap.CategoryCounts[string(PortabilityArchSyscallUnavail)] != 1 {
+		t.Fatalf("unexpected category counts: %+v", snap.CategoryCounts)
+	}
+
+	// 2. PropertyFeedbackTracker: FP (violated but benign), FN (satisfied but fault), TP, MissingInput.
+	spec := &SiteSpec{
+		Name:   "row_150_test",
+		RowNo:  150,
+		Engine: "XV",
+		File:   "mm/mprotect.c",
+		Func:   "prot_commit_flush_ptes",
+		Prop:   "pte_present(ptent)",
+		Checkers: []ObsCheckerSpec{
+			{ID: "pte_present", ObsID: 1, Phase: "pre", Op: "expect_true", RequirePresent: true},
+		},
+	}
+	fb := NewPropertyFeedbackTracker(spec, 10)
+
+	// (a) Static FP: checker VIOLATED on all/one arch, yet all archs succeed identically with no crash
+	fpRes := []*ArchResult{
+		{Arch: "amd64", Status: queue.Success, TargetHits: 1, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}, ObsEvents: []direct.ObsEvent{{ObsID: 1, Phase: ObsPhasePreArch, Val: 0}}},
+		{Arch: "arm64", Status: queue.Success, TargetHits: 1, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}, ObsEvents: []direct.ObsEvent{{ObsID: 1, Phase: ObsPhasePreArch, Val: 0}}},
+		{Arch: "riscv64", Status: queue.Success, TargetHits: 1, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}, ObsEvents: []direct.ObsEvent{{ObsID: 1, Phase: ObsPhasePreArch, Val: 0}}},
+	}
+	if k := fb.Observe([]byte("mprotect(fp)"), fpRes, VerdictObsMismatch, nil); k != StaticFPBenignViolation {
+		t.Fatalf("expected StaticFPBenignViolation, got %s", k)
+	}
+
+	// (b) Static FN: checker SATISFIED everywhere, yet riscv64 crashes
+	fnRes := []*ArchResult{
+		{Arch: "amd64", Status: queue.Success, TargetHits: 1, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}, ObsEvents: []direct.ObsEvent{{ObsID: 1, Phase: ObsPhasePreArch, Val: 1}}},
+		{Arch: "arm64", Status: queue.Success, TargetHits: 1, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}, ObsEvents: []direct.ObsEvent{{ObsID: 1, Phase: ObsPhasePreArch, Val: 1}}},
+		{Arch: "riscv64", Status: queue.Crashed, Crashed: true, CrashTitle: "BUG: bad pud", TargetHits: 1, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}, ObsEvents: []direct.ObsEvent{{ObsID: 1, Phase: ObsPhasePreArch, Val: 1}}},
+	}
+	if k := fb.Observe([]byte("mprotect(fn)"), fnRes, VerdictHardCrash, nil); k != StaticFNSatisfiedButFault {
+		t.Fatalf("expected StaticFNSatisfiedButFault, got %s", k)
+	}
+
+	// (c) Static TP: checker VIOLATED and riscv64 crashes
+	tpRes := []*ArchResult{
+		{Arch: "amd64", Status: queue.Success, TargetHits: 1, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}, ObsEvents: []direct.ObsEvent{{ObsID: 1, Phase: ObsPhasePreArch, Val: 1}}},
+		{Arch: "arm64", Status: queue.Success, TargetHits: 1, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}, ObsEvents: []direct.ObsEvent{{ObsID: 1, Phase: ObsPhasePreArch, Val: 1}}},
+		{Arch: "riscv64", Status: queue.Crashed, Crashed: true, TargetHits: 1, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}, ObsEvents: []direct.ObsEvent{{ObsID: 1, Phase: ObsPhasePreArch, Val: 0}}},
+	}
+	if k := fb.Observe([]byte("mprotect(tp)"), tpRes, VerdictHardCrash, nil); k != StaticTPConfirmed {
+		t.Fatalf("expected StaticTPConfirmed, got %s", k)
+	}
+
+	// (d) Static MissingInput: target hit on all archs, no obs events emitted
+	missRes := []*ArchResult{
+		{Arch: "amd64", Status: queue.Success, TargetHits: 1, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}},
+		{Arch: "arm64", Status: queue.Success, TargetHits: 1, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}},
+		{Arch: "riscv64", Status: queue.Success, TargetHits: 1, Calls: []CallOutcome{{CallName: "mprotect", Errno: 0}}},
+	}
+	if k := fb.Observe([]byte("mprotect(miss)"), missRes, VerdictNone, nil); k != StaticMissingInput {
+		t.Fatalf("expected StaticMissingInput, got %s", k)
+	}
+
+	// Persist both reports to temp workdir.
+	tmpDir := t.TempDir()
+	if err := pm.Save(tmpDir); err != nil {
+		t.Fatalf("pm.Save: %v", err)
+	}
+	if err := fb.Save(tmpDir); err != nil {
+		t.Fatalf("fb.Save: %v", err)
+	}
+	for _, fn := range []string{"portability_summary.json", "property_feedback.json"} {
+		if _, err := os.Stat(filepath.Join(tmpDir, "xarch_reports", fn)); err != nil {
+			t.Fatalf("expected %s to exist: %v", fn, err)
+		}
+	}
+}
+
 func containsAll(s string, subs ...string) bool {
 	for _, sub := range subs {
 		if !containsStr(s, sub) {
