@@ -581,15 +581,35 @@ func (mgr *Manager) initDirectController(enabled map[*prog.Syscall]bool) *direct
             (
                 f'\tflagSiteSpec     = flag.String("sitespec", "", "SyzXArch mismatch site specification JSON file") // {sitespec_marker}\n'
                 f'\tflagXArchSeeds   = flag.String("xarch-seeds", "", "optional directory of initial .prog seeds for multi-arch replay/fuzzing") // {seeds_marker}\n'
-                '\tflagXArchSeedOnly = flag.Bool("xarch-seed-only", false, "exit cleanly after replaying -xarch-seeds and Phase-2 on hits")'
+                '\tflagXArchSeedOnly = flag.Bool("xarch-seed-only", false, "exit cleanly after replaying -xarch-seeds and Phase-2 on hits")\n'
+                '\tflagXArchRewriteLegacy = flag.Bool("xarch-rewrite-legacy", false, "auto-rewrite legacy x86_64 syscalls to asm-generic equivalents")'
             ),
             "manager.go xarch seeds CLI flags",
         )
         src = replace_once(
             src,
             "\t\t\tStabilityReruns: *flagXArchReruns,\n",
-            "\t\t\tStabilityReruns: *flagXArchReruns,\n\t\t\tSeedDir:         *flagXArchSeeds,\n\t\t\tSeedOnly:        *flagXArchSeedOnly,\n",
+            "\t\t\tStabilityReruns:    *flagXArchReruns,\n\t\t\tSeedDir:            *flagXArchSeeds,\n\t\t\tSeedOnly:           *flagXArchSeedOnly,\n\t\t\tRewriteLegacySeeds: *flagXArchRewriteLegacy,\n",
             "manager.go pass SeedDir/SeedOnly",
+        )
+        changed = True
+
+    rewrite_marker = "SYZXARCH_REWRITE_LEGACY_HOOK_V1"
+    if rewrite_marker not in src and "flagXArchRewriteLegacy" not in src:
+        src = replace_once(
+            src,
+            '\tflagXArchSeedOnly = flag.Bool("xarch-seed-only", false, "exit cleanly after replaying -xarch-seeds and Phase-2 on hits")',
+            (
+                '\tflagXArchSeedOnly = flag.Bool("xarch-seed-only", false, "exit cleanly after replaying -xarch-seeds and Phase-2 on hits")\n'
+                f'\tflagXArchRewriteLegacy = flag.Bool("xarch-rewrite-legacy", false, "auto-rewrite legacy x86_64 syscalls to asm-generic equivalents") // {rewrite_marker}'
+            ),
+            "manager.go rewrite-legacy CLI flag",
+        )
+        src = replace_once(
+            src,
+            "\t\t\tSeedOnly:        *flagXArchSeedOnly,\n",
+            "\t\t\tSeedOnly:           *flagXArchSeedOnly,\n\t\t\tRewriteLegacySeeds: *flagXArchRewriteLegacy,\n",
+            "manager.go pass RewriteLegacySeeds",
         )
         changed = True
 

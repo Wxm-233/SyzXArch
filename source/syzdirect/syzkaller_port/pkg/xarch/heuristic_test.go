@@ -534,6 +534,79 @@ func TestPortabilityMonitorAndPropertyFeedback(t *testing.T) {
 	}
 }
 
+func TestCanonicalizeFlagsNRCollisionAndLegacyRewrite(t *testing.T) {
+	// 1. Verify FilterCollidingSyscalls removes phantom open/socketcall while preserving setxattr/getitimer.
+	mocks := makeHeuristicMocks(t, func(arch string, p *prog.Prog) *ArchResult { return &ArchResult{Arch: arch} })
+	archs := make([]ArchExecutor, len(mocks))
+	for i, m := range mocks {
+		archs[i] = m
+	}
+	common := map[string]bool{
+		"open":       true,
+		"setxattr":   true,
+		"openat":     true,
+		"socketcall": true,
+		"getitimer":  true,
+		"pipe2":      true,
+	}
+	removed := FilterCollidingSyscalls(archs, common)
+	if common["open"] {
+		t.Fatalf("expected colliding legacy syscall 'open' to be filtered out, removed=%v", removed)
+	}
+	if !common["setxattr"] || !common["openat"] || !common["pipe2"] {
+		t.Fatalf("legitimate syscalls were unexpectedly removed: %v", common)
+	}
+
+	// 2. Verify CanonicalizeProgForArch remaps O_DIRECT (0x4000 <-> 0x10000) on arm64 while preserving unknown mutated bits.
+	armTgt, err := prog.GetTarget("linux", "arm64")
+	if err != nil {
+		t.Fatalf("GetTarget arm64: %v", err)
+	}
+	rvTgt, err := prog.GetTarget("linux", "riscv64")
+	if err != nil {
+		t.Fatalf("GetTarget riscv64: %v", err)
+	}
+	rawPipe := []byte("pipe2(&(0x7f0000000000)={0xffffffffffffffff, 0xffffffffffffffff}, 0x80004000)\n")
+	armProg, err := armTgt.Deserialize(rawPipe, prog.NonStrict)
+	if err != nil {
+		t.Fatalf("arm64 deserialize pipe2: %v", err)
+	}
+	if n := CanonicalizeProgForArch(armProg, "amd64", "arm64"); n != 1 {
+		t.Fatalf("expected 1 flag arg rewritten on arm64, got %d", n)
+	}
+	gotArmFlag := armProg.Calls[0].Args[1].(*prog.ConstArg).Val
+	if gotArmFlag != 0x80010000 {
+		t.Fatalf("expected arm64 O_DIRECT|0x80000000 = 0x80010000, got 0x%x", gotArmFlag)
+	}
+
+	rvProg, err := rvTgt.Deserialize(rawPipe, prog.NonStrict)
+	if err != nil {
+		t.Fatalf("riscv64 deserialize pipe2: %v", err)
+	}
+	if n := CanonicalizeProgForArch(rvProg, "amd64", "riscv64"); n != 0 {
+		t.Fatalf("expected 0 flag args rewritten on riscv64 for O_DIRECT, got %d", n)
+	}
+
+	// 3. Verify RewriteLegacySyscallsText rescues legacy x86_64 seeds so arm64 & riscv64 deserialize cleanly.
+	legacySeed := []byte(
+		"r0 = inotify_init()\n" +
+			"r1 = open(&(0x7f0000000000)='./file0\\x00', 0x4000, 0x0)\n" +
+			"pipe(&(0x7f0000000040)={<r2=>0xffffffffffffffff, <r3=>0xffffffffffffffff})\n" +
+			"lstat(&(0x7f0000000080)='./file0\\x00', &(0x7f0000000100))\n",
+	)
+	rewritten, nChanged := RewriteLegacySyscallsText(legacySeed)
+	if nChanged != 4 {
+		t.Fatalf("expected 4 legacy calls rewritten, got %d:\n%s", nChanged, string(rewritten))
+	}
+	for _, archName := range []string{"amd64", "arm64", "riscv64"} {
+		tgt, _ := prog.GetTarget("linux", archName)
+		p, err := tgt.Deserialize(rewritten, prog.NonStrict)
+		if err != nil || len(p.Calls) != 4 {
+			t.Fatalf("rewritten legacy seed failed deserialize on %s: err=%v prog=\n%s", archName, err, string(rewritten))
+		}
+	}
+}
+
 func containsAll(s string, subs ...string) bool {
 	for _, sub := range subs {
 		if !containsStr(s, sub) {

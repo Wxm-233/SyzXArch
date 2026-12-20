@@ -243,6 +243,9 @@ func (p *RealArchPool) Execute(ctx context.Context, progBytes []byte) *ArchResul
 			Err:         fmt.Sprintf("deserialize failed: %v", err),
 		}
 	}
+	// Translate arch-dependent UAPI flags (e.g. O_DIRECT 0x4000 <-> 0x10000 on arm64, MAP_32BIT)
+	// before executing on this architecture while preserving unknown/mutated residual bits.
+	CanonicalizeProgForArch(archProg, "amd64", p.name)
 
 	p.mu.RLock()
 	opts := p.execOpts

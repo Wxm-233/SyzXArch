@@ -28,9 +28,10 @@ type CoordinatorConfig struct {
 	StabilityReruns  int       // reruns to confirm Tier 2/3 stability (default 2)
 	MaxCorpus        int       // cap on in-memory corpus entries
 	DisableHeuristic bool      // disable Phase-2 heuristic probing/mutation when true
-	SeedDir          string    // optional directory of initial .prog seeds to replay first
-	SeedOnly         bool      // stop cleanly after evaluating SeedDir (and optional Phase-2 on hits)
-	Logf             func(level int, msg string, args ...any)
+	SeedDir            string    // optional directory of initial .prog seeds to replay first
+	SeedOnly           bool      // stop cleanly after evaluating SeedDir (and optional Phase-2 on hits)
+	RewriteLegacySeeds bool      // auto-rewrite legacy x86_64 syscalls (open/pipe/lstat/inotify_init/...) to asm-generic equivalents
+	Logf               func(level int, msg string, args ...any)
 }
 
 type corpusEntry struct {
@@ -101,6 +102,9 @@ func NewCoordinator(cfg CoordinatorConfig, archs []ArchExecutor) (*Coordinator, 
 		nameSets[i] = a.EnabledCallNames()
 	}
 	commonNames := direct.IntersectSyscallsByName(nameSets)
+	if removed := FilterCollidingSyscalls(archs, commonNames); len(removed) > 0 {
+		cfg.Logf(0, "xarch: filtered %d NR-colliding legacy phantom syscalls: %v", len(removed), removed)
+	}
 
 	primary := archs[0]
 	primaryTarget := primary.Target()
@@ -263,6 +267,9 @@ func (c *Coordinator) runSeedDir(ctx context.Context, dir string) {
 // EvaluateRawSeed broadcasts raw serialized prog bytes to all architectures without
 // requiring pre-filtering, so cross-arch deserialization failures are also measured accurately.
 func (c *Coordinator) EvaluateRawSeed(ctx context.Context, rawBytes []byte) (VerdictTier, *DiffReport) {
+	if c.cfg.RewriteLegacySeeds {
+		rawBytes, _ = RewriteLegacySyscallsText(rawBytes)
+	}
 	results := c.ExecuteAll(ctx, rawBytes)
 	if ctx.Err() != nil {
 		return VerdictNone, nil
