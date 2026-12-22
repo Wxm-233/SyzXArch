@@ -9,58 +9,35 @@
 
 ---
 
-## 一、严格等价替代（23 个）：具体改写方式
+## 一、严格等价替代（23 个）
 
-> **先澄清一个容易误解的点**：这 23 个里**并不是**“只改名字就行”——所有 23 个都需要**改名 + 在指定位置补固定参数**。按参数的改写模式，一共可以归为 5 类，写程序自动转换非常规整。
+*(注：`AT_FDCWD` 为固定常量 `-100`，64 位种子里写作 `0xffffffffffffff9c`，表示“相对于当前工作目录”。)*
 
-*(注：下文中的 `AT_FDCWD` 是固定常量 `-100`，在 64 位种子里写作 `0xffffffffffffff9c`，表示“相对于当前工作目录”。)*
-
-### 类型 1：改名 + 开头补 1 个 `AT_FDCWD`（6 个）
-| 老调用 | 替代调用 | 源码依据（两者调的都是同一个内核函数） |
-| :--- | :--- | :--- |
-| `open(path, flags, mode)` *(串号)* | `openat(AT_FDCWD, path, flags, mode)` | `fs/open.c:1427` 均调用 `do_sys_open()` |
-| `access(path, mode)` | `faccessat(AT_FDCWD, path, mode)` | `fs/open.c:545` 均调用 `do_faccessat(..., 0)` |
-| `chmod(path, mode)` | `fchmodat(AT_FDCWD, path, mode)` | `fs/open.c:753` 均调用 `do_fchmodat(..., 0)` |
-| `mkdir(path, mode)` | `mkdirat(AT_FDCWD, path, mode)` | `fs/namei.c:5467` 均调用 `filename_mkdirat()` |
-| `mknod(path, mode, dev)` | `mknodat(AT_FDCWD, path, mode, dev)` | `fs/namei.c:5353` 均调用 `filename_mknodat()` |
-| `readlink(path, buf, sz)` | `readlinkat(AT_FDCWD, path, buf, sz)` | `fs/stat.c:602` 均调用 `do_readlinkat()` |
-
-### 类型 2：改名 + 开头补 `AT_FDCWD` + 中间补固定标志位（1 个）
-| 老调用 | 替代调用 | 说明 |
-| :--- | :--- | :--- |
-| `creat(path, mode)` | `openat(AT_FDCWD, path, O_CREAT\|O_WRONLY\|O_TRUNC, mode)` | `fs/open.c:1495` 写死了 `flags = 0x241` 后直接调 `do_sys_open()` |
-
-### 类型 3：改名 + 末尾补 1～2 个固定 `0` 参数（7 个）
-| 老调用 | 替代调用 | 源码依据 |
-| :--- | :--- | :--- |
-| `pipe(fds)` | `pipe2(fds, 0)` | `fs/pipe.c:1140` 调用 `do_pipe2(fds, 0)` |
-| `inotify_init()` | `inotify_init1(0)` | `fs/notify/inotify/inotify_user.c:725` 调用 `do_inotify_init(0)` |
-| `eventfd(count)` | `eventfd2(count, 0)` | `fs/eventfd.c:419` 调用 `do_eventfd(count, 0)` |
-| `signalfd(fd, mask, sz)` | `signalfd4(fd, mask, sz, 0)` | `fs/signalfd.c:311` 与 `signalfd4(..., 0)` 走同一逻辑 |
-| `renameat(d1, old, d2, new)` | `renameat2(d1, old, d2, new, 0)` | `fs/namei.c:6358` 调用 `filename_renameat2(..., 0)`（RISC-V 连 `renameat` 也没有） |
-| `getpgrp()` | `getpgid(0)` | `kernel/sys.c:1222` 调用 `do_getpgid(0)` |
-| `epoll_wait(ep, ev, max, to)` | `epoll_pwait(ep, ev, max, to, NULL, 0)` | `fs/eventpoll.c:2832` 传 `sigmask=NULL` 时直接跳过信号掩码逻辑，调用完全相同的 `do_epoll_wait()` |
-
-### 类型 4：改名 + 中间插 1 个 `AT_FDCWD`（1 个）
-| 老调用 | 替代调用 | 说明 |
-| :--- | :--- | :--- |
-| `symlink(target, linkpath)` | `symlinkat(target, AT_FDCWD, linkpath)` | 注意 `AT_FDCWD` 必须插在**第 2 个位置**（`linkpath` 前面），不能插在开头 |
-
-### 类型 5：改名 + 开头补 `AT_FDCWD` + 末尾补 1 个标志位（6 个）
-| 老调用 | 替代调用 | 说明 |
-| :--- | :--- | :--- |
-| `chown(path, uid, gid)` | `fchownat(AT_FDCWD, path, uid, gid, 0)` | 跟随符号链接（`flags=0`） |
-| `lchown(path, uid, gid)` | `fchownat(AT_FDCWD, path, uid, gid, AT_SYMLINK_NOFOLLOW)` | 不跟随符号链接（`flags=0x100`） |
-| `unlink(path)` | `unlinkat(AT_FDCWD, path, 0)` | 删除普通文件（`flags=0`） |
-| `rmdir(path)` | `unlinkat(AT_FDCWD, path, AT_REMOVEDIR)` | 删除目录（`flags=0x200`） |
-| `stat(path, buf)` | `newfstatat(AT_FDCWD, path, buf, 0)` | 跟随符号链接（`flags=0`）；注：在 Syzkaller 中 `newfstatat` 已按各架构自动适配 `struct stat` 布局 |
-| `lstat(path, buf)` | `newfstatat(AT_FDCWD, path, buf, AT_SYMLINK_NOFOLLOW)` | 不跟随符号链接（`flags=0x100`） |
-
-### 类型 6：改名 + 在两个路径前各补 1 个 `AT_FDCWD` + 末尾补 `0`（2 个）
-| 老调用 | 替代调用 | 说明 |
-| :--- | :--- | :--- |
-| `link(old, new)` | `linkat(AT_FDCWD, old, AT_FDCWD, new, 0)` | 一共补 3 个参数 |
-| `rename(old, new)` | `renameat2(AT_FDCWD, old, AT_FDCWD, new, 0)` | 一共补 3 个参数 |
+| 老调用 | 替代调用 |
+| :--- | :--- |
+| `open(path, flags, mode)` | `openat(AT_FDCWD, path, flags, mode)` |
+| `creat(path, mode)` | `openat(AT_FDCWD, path, O_CREAT\|O_WRONLY\|O_TRUNC, mode)` |
+| `access(path, mode)` | `faccessat(AT_FDCWD, path, mode)` |
+| `chmod(path, mode)` | `fchmodat(AT_FDCWD, path, mode)` |
+| `chown(path, uid, gid)` | `fchownat(AT_FDCWD, path, uid, gid, 0)` |
+| `lchown(path, uid, gid)` | `fchownat(AT_FDCWD, path, uid, gid, AT_SYMLINK_NOFOLLOW)` |
+| `mkdir(path, mode)` | `mkdirat(AT_FDCWD, path, mode)` |
+| `rmdir(path)` | `unlinkat(AT_FDCWD, path, AT_REMOVEDIR)` |
+| `unlink(path)` | `unlinkat(AT_FDCWD, path, 0)` |
+| `mknod(path, mode, dev)` | `mknodat(AT_FDCWD, path, mode, dev)` |
+| `link(old, new)` | `linkat(AT_FDCWD, old, AT_FDCWD, new, 0)` |
+| `symlink(target, linkpath)` | `symlinkat(target, AT_FDCWD, linkpath)` |
+| `readlink(path, buf, sz)` | `readlinkat(AT_FDCWD, path, buf, sz)` |
+| `rename(old, new)` | `renameat2(AT_FDCWD, old, AT_FDCWD, new, 0)` |
+| `renameat(d1, old, d2, new)` | `renameat2(d1, old, d2, new, 0)` |
+| `stat(path, buf)` | `newfstatat(AT_FDCWD, path, buf, 0)` |
+| `lstat(path, buf)` | `newfstatat(AT_FDCWD, path, buf, AT_SYMLINK_NOFOLLOW)` |
+| `pipe(fds)` | `pipe2(fds, 0)` |
+| `inotify_init()` | `inotify_init1(0)` |
+| `eventfd(count)` | `eventfd2(count, 0)` |
+| `signalfd(fd, mask, sz)` | `signalfd4(fd, mask, sz, 0)` |
+| `getpgrp()` | `getpgid(0)` |
+| `epoll_wait(ep, ev, max, to)` | `epoll_pwait(ep, ev, max, to, NULL, 0)` |
 
 ---
 
